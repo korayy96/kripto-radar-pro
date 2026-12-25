@@ -1,7 +1,7 @@
 
 name: Kripto Radar Pro
 
-on:
+'on':
   workflow_dispatch:
   schedule:
     - cron: '*/30 * * * *'
