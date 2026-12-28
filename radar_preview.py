@@ -12,7 +12,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
-SPOT = "https://api.binance.com"
+SPOT = "https://data-api.binance.vision"
 FUTURES = "https://fapi.binance.com"
 WATCH = "BMT,HEMI,W,USUAL,REZ,APE,TLM,PLUME,STO,LUMIA,ACE,KITE,LISTA,BANK"
 INTERVALS = {"5m": 300000, "15m": 900000, "1h": 3600000, "4h": 14400000}
