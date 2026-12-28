@@ -1,0 +1,73 @@
+name: Coinalyze Test
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    env:
+      COINALYZE_API_KEY: ${{ secrets.COINALYZE_API_KEY }}
+    steps:
+      - name: Vadeli veri testi
+        run: |
+          python3 - <<'PY'
+          import os, json, time
+          from urllib.request import Request, urlopen
+          from urllib.parse import urlencode
+          from urllib.error import HTTPError
+
+          key = os.environ.get("COINALYZE_API_KEY", "")
+          if not key:
+              raise SystemExit("COINALYZE_API_KEY bulunamadi")
+
+          def get(path, **params):
+              url = "https://api.coinalyze.net/v1/" + path
+              if params:
+                  url += "?" + urlencode(params)
+              req = Request(url, headers={"api_key": key})
+              try:
+                  with urlopen(req, timeout=20) as res:
+                      return json.load(res)
+              except HTTPError as e:
+                  raise RuntimeError(f"{path}: HTTP {e.code}") from None
+
+          exchanges = get("exchanges")
+          codes = {e["code"] for e in exchanges
+                   if "binance" in e["name"].lower()
+                   and "us" not in e["name"].lower().split()}
+          markets = get("future-markets")
+          end = int(time.time())
+          ready = 0
+          for coin in ["BMT", "HEMI", "W", "USUAL", "REZ"]:
+              matches = [m for m in markets
+                         if m["exchange"] in codes
+                         and m["symbol_on_exchange"] == coin + "USDT"
+                         and m["is_perpetual"]]
+              print("\n" + coin + "USDT")
+              if len(matches) != 1:
+                  print("Tekil Binance kontrati bulunamadi")
+                  continue
+              symbol = matches[0]["symbol"]
+              ok = True
+              for path in ["funding-rate", "open-interest-history",
+                           "long-short-ratio-history", "liquidation-history"]:
+                  try:
+                      args = {"symbols": symbol}
+                      if path.endswith("-history"):
+                          args.update({"interval": "15min", "from": end-7200, "to": end})
+                      if path == "liquidation-history":
+                          args["convert_to_usd"] = "true"
+                      result = get(path, **args)
+                      rows = result[0].get("history", []) if path.endswith("-history") else result
+                      if not rows:
+                          raise ValueError("Veri yok")
+                      row = max(rows, key=lambda r: r.get("t", r.get("update", 0)))
+                      print(path, json.dumps(row))
+                  except Exception as e:
+                      ok = False
+                      print(path, "HATA:", type(e).__name__, str(e) if isinstance(e, RuntimeError) else "")
+              ready += int(ok)
+          print(f"Tam veri alinan coin: {ready}/5")
+          if not ready:
+              raise SystemExit("Tam veri alinamadi")
+          PY
