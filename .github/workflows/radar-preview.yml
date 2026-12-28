@@ -1,0 +1,34 @@
+name: Radarix Onizleme
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Radar test modu
+        type: choice
+        options:
+          - demo
+          - live
+          - telegram-report
+        default: demo
+permissions:
+  contents: read
+jobs:
+  preview:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Demo testi
+        run: python radar_preview.py --demo
+      - name: Gercek piyasa testi
+        if: inputs.mode == 'live'
+        run: python radar_preview.py --symbols BMT,HEMI,W,USUAL,REZ --interval 15m
+      - name: Telegram radar raporu
+        if: inputs.mode == 'telegram-report'
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python radar_preview.py --symbols BMT,HEMI,W,USUAL,REZ --interval 15m --send
