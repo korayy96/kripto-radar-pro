@@ -1,0 +1,137 @@
+name: Radarix Birlesik Onizleme
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Raporun hedefi"
+        type: choice
+        options: [log, telegram]
+        default: log
+permissions:
+  contents: read
+jobs:
+  preview:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      COINALYZE_API_KEY: ${{ secrets.COINALYZE_API_KEY }}
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+      MODE: ${{ inputs.mode }}
+    steps:
+      - name: Birlesik radar
+        run: |
+          python3 - <<'PY'
+          import os, json, time, statistics, math
+          from urllib.request import Request, urlopen
+          from urllib.parse import urlencode
+          from datetime import datetime, timezone, timedelta
+
+          key = os.environ["COINALYZE_API_KEY"]
+          if not key:
+              raise SystemExit("Coinalyze anahtari eksik")
+          coins = ["BMT", "HEMI", "W", "USUAL", "REZ"]
+          now = int(time.time())
+          slot = now // 900 * 900 - 900
+          tr = timezone(timedelta(hours=3))
+          def ts(t):
+              return datetime.fromtimestamp(t, tr).strftime("%H:%M")
+          def get(url, args=None, headers=None, payload=None):
+              req = Request(url + ("?" + urlencode(args) if args else ""),
+                            headers=headers or {}, data=payload)
+              with urlopen(req, timeout=15) as res:
+                  return json.load(res)
+          def co(path, **args):
+              return get("https://api.coinalyze.net/v1/" + path,
+                         args, {"api_key": key})
+          def history(path, symbol, **extra):
+              data = co(path, symbols=symbol, interval="15min",
+                        **{"from": slot-7200, "to": now}, **extra)
+              return [r for r in data[0]["history"] if int(r["t"]) <= slot]
+
+          lines = ["RADARIX | Birleşik önizleme",
+                   datetime.fromtimestamp(now, tr).strftime("%d.%m.%Y %H:%M TSİ"),
+                   "Kaynak: Binance Spot + Coinalyze (Binance vadeli)"]
+          count = 0
+          for coin in coins:
+              pair = coin + "USDT"
+              symbol = pair + "_PERP.A"
+              block = [pair + " | 15 dk"]
+              try:
+                  rows = get("https://data-api.binance.vision/api/v3/klines",
+                             {"symbol": pair, "interval": "15m", "limit": 50})
+                  closed = [r for r in rows if int(r[6]) < now*1000]
+                  if len(closed) < 21 or int(closed[-1][0]) != slot*1000:
+                      raise ValueError("Spot eski")
+                  if any(int(b[0])-int(a[0]) != 900000 for a,b in zip(closed[-21:],closed[-20:])):
+                      raise ValueError("Spot bosluk")
+                  last = closed[-1]
+                  price = float(last[4])
+                  buy = 100*float(last[10])/float(last[7])
+                  vol = float(last[7])/statistics.mean(float(r[7]) for r in closed[-21:-1])
+                  change = 100*(price/float(closed[-2][4])-1)
+                  low = min(float(r[3]) for r in closed[-21:-1])
+                  high = max(float(r[2]) for r in closed[-21:-1])
+                  if not all(math.isfinite(x) for x in (price,buy,vol,change,low,high)) or not 0<=buy<=100 or price<=0 or vol<=0:
+                      raise ValueError("Spot gecersiz")
+                  block += [f"Fiyat {price:.8g} | Mum %{change:+.2f}",
+                            f"Spot alıcı %{buy:.1f} / satıcı %{100-buy:.1f} | Hacim {vol:.2f}x",
+                            f"20 mum destek/direnç: {low:.8g} / {high:.8g}"]
+              except Exception as e:
+                  block.append("Spot veri doğrulanamadı: " + type(e).__name__)
+                  lines += [""] + block
+                  continue
+              try:
+                  funding = co("funding-rate", symbols=symbol)[0]
+                  f = float(funding["value"])
+                  age = now - int(funding["update"])/1000
+                  if not -60 <= age <= 300 or not math.isfinite(f):
+                      raise ValueError("Funding eski")
+                  oi = next(r for r in history("open-interest-history",symbol) if int(r["t"]) == slot)
+                  ratio = next(r for r in history("long-short-ratio-history",symbol) if int(r["t"]) == slot)
+                  delta = 100*(float(oi["c"])/float(oi["o"])-1)
+                  l,s = float(ratio["l"]),float(ratio["s"])
+                  if not all(math.isfinite(x) for x in (delta,l,s)) or not (0<=l<=100 and 0<=s<=100 and abs(l+s-100)<1):
+                      raise ValueError("Vadeli gecersiz")
+                  block += [f"Long hesap %{l:.2f} / Short %{s:.2f}",
+                            f"OI %{delta:+.2f} | Funding {'negatif' if f<0 else 'pozitif' if f>0 else 'nötr'}"]
+                  active = vol>=1.5 and delta>=2
+                  short = active and s>=55 and f<0 and buy>=55 and change>0
+                  long = active and l>=55 and f>0 and buy<=45 and change<0
+                  block.append("İzleme: " + ("Short squeeze adayı" if short else "Long squeeze adayı" if long else "Güçlü koşullar yok"))
+                  count += 1
+              except Exception as e:
+                  block.append("Vadeli analiz yok: " + type(e).__name__)
+              try:
+                  liq = max(history("liquidation-history",symbol,convert_to_usd="true"),key=lambda r:r["t"])
+                  a,b = float(liq["l"]),float(liq["s"])
+                  if not all(math.isfinite(x) and x>=0 for x in (a,b)):
+                      raise ValueError("Likidasyon gecersiz")
+                  block.append(f"Son kayıt {ts(liq['t'])} | Likidasyon Long ${a:.2f} / Short ${b:.2f}")
+              except Exception:
+                  block.append("Likidasyon kaydı yok veya eksik")
+              lines += [""] + block
+
+          lines += ["", f"Spot + vadeli analiz: {count}/5",
+                    "Squeeze koşulları deneysel; gerçekleşeceği kesin değildir.",
+                    "Likidasyon: geçmiş kayıt; destek/direnç tahmindir."]
+          report = "\n".join(lines)
+          print(report)
+          if count == 0:
+              raise SystemExit("Vadeli analiz yok")
+          if os.environ.get("MODE") == "telegram":
+              token = os.environ.get("TELEGRAM_BOT_TOKEN","")
+              chat = os.environ.get("TELEGRAM_CHAT_ID","")
+              if not token or not chat:
+                  raise SystemExit("Telegram ayari eksik")
+              try:
+                  data = json.dumps({"chat_id":chat,"text":report}).encode()
+                  res = get("https://api.telegram.org/bot"+token+"/sendMessage",
+                            headers={"Content-Type":"application/json"},payload=data)
+                  if not res.get("ok"):
+                      raise ValueError()
+              except Exception:
+                  raise SystemExit("Telegram gonderimi basarisiz") from None
+          
+              print("Telegram gonderildi")
+          PY
