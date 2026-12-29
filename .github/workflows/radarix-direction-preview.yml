@@ -1,0 +1,149 @@
+name: Radarix Yon Onizleme
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Raporun hedefi
+        type: choice
+        options: [log, telegram]
+        default: log
+permissions:
+  contents: read
+jobs:
+  preview:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Yon ve likidite testi
+        env:
+          MODE: ${{ inputs.mode }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          python3 - <<'PY'
+          import os, json, time
+          from urllib.request import Request, urlopen
+          from urllib.parse import urlencode
+          from urllib.error import HTTPError
+          from datetime import datetime, timezone, timedelta
+
+          BASE = "https://data-api.binance.vision/api/v3/"
+          SYMBOLS = ["BTCUSDT","BMTUSDT","HEMIUSDT","WUSDT","USUALUSDT","REZUSDT"]
+
+          def get(path, **params):
+              with urlopen(BASE + path + "?" + urlencode(params), timeout=15) as r:
+                  return json.load(r)
+
+          def flow(rows):
+              total = sum(float(x[7]) for x in rows)
+              buy = sum(float(x[10]) for x in rows)
+              if total <= 0 or not 0 <= buy <= total:
+                  raise ValueError("Gecersiz hacim")
+              return buy, total-buy, 100*buy/total
+
+          def price(x):
+              return f"{x:.10f}".rstrip("0").rstrip(".")
+
+          def change(a,b):
+              return 100*(b/a-1)
+
+          def analyze(rows, depth):
+              p = float(rows[-1][4])
+              r5 = change(float(rows[-5][1]),p)
+              r15 = change(float(rows[-15][1]),p)
+              b5,s5,a5 = flow(rows[-5:])
+              b15,s15,a15 = flow(rows[-15:])
+              baseline = sum(float(x[7]) for x in rows[-115:-15])/100
+              vol = (b5+s5)/5/baseline if baseline > 0 else 0
+              history = rows[-115:-15]
+              recent = rows[-15:]
+              support = min(float(x[3]) for x in history)
+              resistance = max(float(x[2]) for x in history)
+              touches = [i for i,x in enumerate(recent)
+                         if float(x[3]) <= support*1.001
+                         and float(x[2]) >= support*.999]
+              count = sum(i == 0 or i-1 not in touches for i in touches)
+              reaction = "Destek temasi yok"
+              if touches:
+                  segment = recent[touches[-1]:]
+                  low = min(float(x[3]) for x in segment)
+                  rb,rs,_ = flow(segment)
+                  reaction = (f"Destek temas: {count} | Dipten tepki: {change(low,p):+.2f}%\n"
+                              f"Son temas mumundan beri alis/satis: {rb:,.0f}/{rs:,.0f} USDT")
+                  if p < support:
+                      reaction += "\nFiyat destek altinda"
+              book = "Emir defteri verisi eksik"
+              if depth and depth.get("bids") and depth.get("asks"):
+                  bids = [(float(x),float(y)) for x,y in depth["bids"]]
+                  asks = [(float(x),float(y)) for x,y in depth["asks"]]
+                  mid = (bids[0][0]+asks[0][0])/2
+                  lo,hi = mid*.995,mid*1.005
+                  if bids[-1][0] <= lo and asks[-1][0] >= hi:
+                      bid = sum(x*y for x,y in bids if x>=lo)
+                      ask = sum(x*y for x,y in asks if x<=hi)
+                      book = f"Bekleyen emirler (+/-0.5%): Alis {bid:,.0f} / Satis {ask:,.0f} USDT"
+                  else:
+                      book = "Emir defteri: +/-0.5% araligi eksik"
+              status = "BEKLE - karisik veya zayif veri"
+              if a5>=60 and a15>=55 and r5>0 and r15>0 and vol>=1.3:
+                  status = "AL ADAYI - deneysel yukari egilim"
+              elif a5<=40 and a15<=45 and r5<0 and r15<0 and vol>=1.3:
+                  status = "SATIS BASKISI - deneysel asagi egilim"
+              return (f"Fiyat: {price(p)} USDT\n"
+                      f"5dk {r5:+.2f}% | 15dk {r15:+.2f}%\n"
+                      f"5dk alici/satici: %{a5:.1f}/%{100-a5:.1f}\n"
+                      f"5dk agresif alis/satis: {b5:,.0f}/{s5:,.0f} USDT\n"
+                      f"15dk alici: %{a15:.1f} | CVD 15dk: {b15-s15:+,.0f} USDT\n"
+                      f"Hacim: {vol:.2f}x\n"
+                      f"Destek/direnc: {price(support)} / {price(resistance)}\n"
+                      f"{reaction}\n{book}\n{status}")
+
+          def send(message):
+              token = os.environ.get("TELEGRAM_BOT_TOKEN","")
+              chat = os.environ.get("TELEGRAM_CHAT_ID","")
+              if not token or not chat:
+                  raise SystemExit("Telegram secret eksik")
+              payload = json.dumps({"chat_id":chat,"text":message}).encode()
+              try:
+                  req = Request("https://api.telegram.org/bot"+token+"/sendMessage",
+                                data=payload,headers={"Content-Type":"application/json"})
+                  with urlopen(req,timeout=20) as r:
+                      if not json.load(r).get("ok"):
+                          raise ValueError()
+              except Exception:
+                  raise SystemExit("Telegram gonderimi basarisiz; gizli degerler yazdirilmadi")
+
+          def main():
+              stamp = datetime.now(timezone(timedelta(hours=3))).strftime("%d.%m.%Y %H:%M TSI")
+              reports = []
+              ok = 0
+              for symbol in SYMBOLS:
+                  try:
+                      rows = get("klines",symbol=symbol,interval="1m",limit=150)
+                      now = int(time.time()*1000)
+                      rows = [x for x in rows if int(x[6]) < now]
+                      if (len(rows)<115 or now-int(rows[-1][6])>120000
+                          or any(int(b[0])-int(a[0])!=60000 for a,b in zip(rows[-115:],rows[-114:]))):
+                          raise ValueError("Eksik veya eski mumlar")
+                      try:
+                          depth = get("depth",symbol=symbol,limit=1000)
+                      except Exception as e:
+                          print(symbol,"Emir defteri:",str(e))
+                          depth = None
+                      report = analyze(rows,depth)
+                      ok += 1
+                  except Exception as e:
+                      report = "Veri eksik; sinyal yok: " + str(e)
+                  reports.append(symbol+"\n"+report)
+              header = "RADARIX | Yon onizleme\n"+stamp+"\nBinance Spot | Kapanmis 1dk mumlar\n"
+              footer = f"Veri: {ok}/{len(SYMBOLS)} | Kurallar deneysel. Emirler iptal edilebilir; likidasyon haritasi degildir."
+              for start in range(0,len(reports),3):
+                  msg = header+"\n"+"\n\n".join(reports[start:start+3])+"\n\n"+footer
+                  print(msg)
+                  if os.environ.get("MODE")=="telegram" and ok:
+                      send(msg)
+                      time.sleep(1)
+              if ok != len(SYMBOLS):
+                  raise SystemExit("Eksik piyasa verisi")
+          main()
+          PY
