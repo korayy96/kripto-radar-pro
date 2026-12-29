@@ -1,0 +1,201 @@
+name: Radarix Görsel Önizleme
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Raporun hedefi
+        type: choice
+        options: [telegram, log]
+        default: telegram
+permissions:
+  contents: read
+jobs:
+  preview:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Görsel kitaplıklarını kur
+        run: |
+          python3 -m venv .radarix-venv
+          .radarix-venv/bin/python -m pip install Pillow requests
+      - name: Radarix görsel kartları
+        env:
+          MODE: ${{ inputs.mode }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          .radarix-venv/bin/python - <<'PY'
+          import os, io, json, time, math
+          from datetime import datetime, timezone, timedelta
+          from urllib.request import urlopen
+          from urllib.parse import urlencode
+          from PIL import Image, ImageDraw, ImageFont
+          import requests
+
+          BASE = "https://data-api.binance.vision/api/v3/"
+          SYMBOLS = ["BTCUSDT","BMTUSDT","HEMIUSDT","WUSDT","USUALUSDT","REZUSDT"]
+          BG, PANEL, WHITE, MUTED = "#0A1424", "#142338", "#F3F7FC", "#A9BCD2"
+          GREEN, RED, AMBER, BLUE = "#48D99B", "#FF777C", "#FFD17B", "#67B7FF"
+          FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSans"
+          def get(path, **params):
+              with urlopen(BASE+path+"?"+urlencode(params), timeout=15) as r:
+                  return json.load(r)
+          def flow(rows):
+              total = sum(float(x[7]) for x in rows)
+              buy = sum(float(x[10]) for x in rows)
+              if total <= 0 or not 0 <= buy <= total:
+                  raise ValueError("Geçersiz işlem hacmi")
+              return buy, total-buy, 100*buy/total
+          def change(a,b): return 100*(b/a-1)
+          def price(x): return f"{x:.10f}".rstrip("0").rstrip(".")
+          def money(x): return f"{x:,.0f}".replace(",",".")
+          def percent(x): return f"{x:+.2f}%".replace(".",",")
+          def validate(rows, now):
+              rows = [x for x in rows if int(x[6]) < now]
+              if (len(rows)<115 or now-int(rows[-1][6])>120000
+                  or any(int(b[0])-int(a[0])!=60000 for a,b in zip(rows[-115:],rows[-114:]))):
+                  raise ValueError("Eksik veya eski mumlar")
+              return rows
+          def analyze(rows,depth):
+              p = float(rows[-1][4])
+              r5,r15 = change(float(rows[-5][1]),p),change(float(rows[-15][1]),p)
+              b5,s5,a5 = flow(rows[-5:])
+              b15,s15,a15 = flow(rows[-15:])
+              baseline = sum(float(x[7]) for x in rows[-115:-15])/100
+              if baseline<=0: raise ValueError("Hacim referansı eksik")
+              vol=(b5+s5)/5/baseline
+              hist, recent=rows[-115:-15],rows[-15:]
+              support=min(float(x[3]) for x in hist)
+              resist=max(float(x[2]) for x in hist)
+              hits=[i for i,x in enumerate(recent) if float(x[3])<=support*1.001 and float(x[2])>=support*.999]
+              count=sum(i==0 or i-1 not in hits for i in hits)
+              bounce=rb=rs=None
+              if hits:
+                  segment=recent[hits[-1]:]
+                  bounce=change(min(float(x[3]) for x in segment),p)
+                  try: rb,rs,_=flow(segment)
+                  except ValueError: pass
+              book=None
+              if depth and depth.get("bids") and depth.get("asks"):
+                  bids=[(float(x),float(y)) for x,y in depth["bids"]]
+                  asks=[(float(x),float(y)) for x,y in depth["asks"]]
+                  mid=(bids[0][0]+asks[0][0])/2
+                  lo,hi=mid*.995,mid*1.005
+                  if bids[-1][0]<=lo and asks[-1][0]>=hi:
+                      book=(sum(x*y for x,y in bids if x>=lo),sum(x*y for x,y in asks if x<=hi))
+              status="BEKLE"
+              if a5>=60 and a15>=55 and r5>0 and r15>0 and vol>=1.3: status="AL ADAYI"
+              elif a5<=40 and a15<=45 and r5<0 and r15<0 and vol>=1.3: status="SATIŞ BASKISI"
+              return dict(p=p,r5=r5,r15=r15,b5=b5,s5=s5,a5=a5,a15=a15,cvd=b15-s15,vol=vol,support=support,resist=resist,count=count,bounce=bounce,rb=rb,rs=rs,book=book,status=status)
+          def card(symbol,rows,m,stamp,demo=False):
+              im=Image.new("RGB",(1080,1590),BG)
+              d=ImageDraw.Draw(im)
+              def txt(x,y,s,size=29,color=WHITE,bold=False,anchor=None):
+                  f=ImageFont.truetype(FONT+("-Bold" if bold else "")+".ttf",size)
+                  d.text((x,y),str(s),font=f,fill=color,anchor=anchor)
+              def panel(y,h): d.rounded_rectangle((32,y,1048,y+h),radius=24,fill=PANEL)
+              def bar(x,y,w,ratio):
+                  d.rounded_rectangle((x,y,x+w,y+24),radius=12,fill=RED)
+                  if ratio>0:
+                      d.rounded_rectangle((x,y,x+w*min(100,ratio)/100,y+24),radius=min(12,w*ratio/200),fill=GREEN)
+              def col(v): return GREEN if v>0 else RED if v<0 else MUTED
+              sc={"AL ADAYI":GREEN,"SATIŞ BASKISI":RED,"BEKLE":AMBER}[m["status"]]
+              txt(40,25,"RADARIX",42,BLUE,True)
+              txt(1040,35,"SPOT • 1 DK MUM",24,MUTED,anchor="ra")
+              txt(40,83,stamp+("  •  SENTETİK ÖRNEK" if demo else ""),24,MUTED)
+              txt(40,128,symbol.replace("USDT"," / USDT"),42,WHITE,True)
+              txt(40,180,price(m["p"])+" $",52,WHITE,True)
+              d.rounded_rectangle((665,140,1048,229),radius=22,fill=PANEL,outline=sc,width=3)
+              txt(856,185,m["status"],31,sc,True,anchor="mm")
+              panel(252,348)
+              txt(56,270,"Fiyat hareketi",30,WHITE,True)
+              txt(1020,277,"Son 30 dakika",23,MUTED,anchor="ra")
+              candles=rows[-30:]
+              lo=min(float(x[3]) for x in candles); hi=max(float(x[2]) for x in candles)
+              pad=max((hi-lo)*.12,hi*.0001); lo-=pad; hi+=pad
+              x0,x1,y0,y1=62,835,326,530
+              def yy(p): return y1-(p-lo)/(hi-lo)*(y1-y0)
+              for k in range(3):
+                  val=hi-(hi-lo)*k/2; y=yy(val)
+                  d.line((x0,y,x1,y),fill="#314459",width=1)
+                  txt(1020,y,price(val),21,MUTED,anchor="rm")
+              for i,r in enumerate(candles):
+                  o,h,l,c=map(float,r[1:5]); x=x0+(i+.5)*(x1-x0)/len(candles); color=GREEN if c>=o else RED
+                  d.line((x,yy(h),x,yy(l)),fill=color,width=3)
+                  d.rectangle((x-7,min(yy(o),yy(c)),x+7,max(yy(o),yy(c),min(yy(o),yy(c))+3)),fill=color)
+              txt(58,552,"5 dk "+percent(m["r5"]),29,col(m["r5"]),True)
+              txt(1020,552,"15 dk "+percent(m["r15"]),29,col(m["r15"]),True,anchor="ra")
+              panel(616,292)
+              txt(56,632,"Alım / satım baskısı • 5 dk",30,WHITE,True)
+              txt(56,681,f"Alıcı %{m['a5']:.1f}".replace(".",","),31,GREEN,True)
+              txt(1020,681,f"Satıcı %{100-m['a5']:.1f}".replace(".",","),31,RED,True,anchor="ra")
+              bar(56,728,964,m["a5"])
+              txt(56,766,money(m["b5"])+" $ alım",28,GREEN)
+              txt(1020,766,money(m["s5"])+" $ satım",28,RED,anchor="ra")
+              txt(56,816,f"15 dk alıcı: %{m['a15']:.1f}".replace(".",","),25,MUTED)
+              txt(1020,816,"Net akış: "+("+" if m["cvd"]>=0 else "-")+money(abs(m["cvd"]))+" $",25,col(m["cvd"]),anchor="ra")
+              txt(56,857,"Hacim: "+f"{m['vol']:.2f}".replace(".",",")+" kat",29,WHITE,True)
+              txt(1020,863,"1 kat = normal hacim",23,MUTED,anchor="ra")
+              panel(924,234)
+              txt(56,939,"Destek ve direnç",30,WHITE,True)
+              txt(56,989,"Destek",24,MUTED)
+              txt(1020,989,"Direnç",24,MUTED,anchor="ra")
+              txt(56,1023,price(m["support"])+" $",36,GREEN,True)
+              txt(1020,1023,price(m["resist"])+" $",36,RED,True,anchor="ra")
+              txt(56,1080,f"Son 15 dk: {m['count']} destek teması",26,WHITE)
+              txt(1020,1080,"Tepki: "+(percent(m["bounce"]) if m["bounce"] is not None else "Yok"),26,MUTED,anchor="ra")
+              if m["rb"] is not None:
+                  txt(56,1118,"Temastan sonra alım/satım: "+money(m["rb"])+" / "+money(m["rs"])+" $",23,MUTED)
+              elif m["p"]<m["support"]:
+                  txt(56,1118,"Fiyat destek seviyesinin altında.",23,RED)
+              panel(1174,172)
+              txt(56,1190,"Bekleyen emirler • fiyata ±%0,5",28,WHITE,True)
+              if m["book"]:
+                  b,a=m["book"]
+                  txt(56,1234,"Alış "+money(b)+" $",28,GREEN,True)
+                  txt(1020,1234,"Satış "+money(a)+" $",28,RED,True,anchor="ra")
+                  bar(56,1276,964,100*b/(b+a) if b+a else 50)
+              else:
+                  txt(56,1236,"Emir defterinin tamamı alınamadı.",27,AMBER)
+              txt(56,1312,"Emirler iptal edilebilir; likidasyon haritası değildir.",21,MUTED)
+              panel(1362,168)
+              txt(56,1377,"Radarix yorumu",29,sc,True)
+              notes={
+                "AL ADAYI":["Alıcı baskısı ve fiyat hareketi aynı yönde.","Hacim artmış; yükseliş kesin değil."],
+                "SATIŞ BASKISI":["Satıcılar baskın; fiyat ve hacim düşüşü destekliyor.","Düşüşün devamı kesin değil."],
+                "BEKLE":["Alım, satım, fiyat veya hacim teyidi yetersiz.","Güçlü bir yön sinyali oluşmadı."]}
+              for i,line in enumerate(notes[m["status"]]): txt(56,1425+37*i,line,27,WHITE)
+              txt(40,1546,"Deneysel kurallar • fiyat garantisi yok • otomatik işlem yapmaz",22,MUTED)
+              return im
+          def send(im,symbol,caption):
+              token=os.environ.get("TELEGRAM_BOT_TOKEN","")
+              chat=os.environ.get("TELEGRAM_CHAT_ID","")
+              if not token or not chat: raise RuntimeError("Telegram secret eksik")
+              buf=io.BytesIO(); im.save(buf,format="PNG"); buf.seek(0)
+              try:
+                  r=requests.post("https://api.telegram.org/bot"+token+"/sendPhoto",
+                      data={"chat_id":chat,"caption":caption},
+                      files={"photo":(symbol+".png",buf,"image/png")},timeout=35)
+                  if not r.ok or not r.json().get("ok"): raise RuntimeError()
+              except Exception:
+                  raise RuntimeError("Telegram görsel gönderimi başarısız (gizli bilgiler korunuyor)") from None
+          def main():
+              failures=[]
+              for symbol in SYMBOLS:
+                  try:
+                      rows=validate(get("klines",symbol=symbol,interval="1m",limit=150),int(time.time()*1000))
+                      try: depth=get("depth",symbol=symbol,limit=1000)
+                      except Exception: depth=None
+                      m=analyze(rows,depth)
+                      stamp=datetime.fromtimestamp((int(rows[-1][6])+1)/1000,timezone(timedelta(hours=3))).strftime("%d.%m.%Y %H:%M TSİ")
+                      im=card(symbol,rows,m,stamp)
+                      if os.environ.get("MODE")=="telegram":
+                          send(im,symbol,f"{symbol} | {m['status']} | {stamp}")
+                          time.sleep(1)
+                      print(symbol,m["status"],"Görsel hazır")
+                  except Exception as e:
+                      print(symbol,type(e).__name__, "Analiz veya gönderim başarısız")
+                      failures.append(symbol)
+              if failures: raise SystemExit("Başarısız: "+", ".join(failures))
+          if __name__=="__main__": main()
+          PY
