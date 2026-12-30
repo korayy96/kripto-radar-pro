@@ -1,0 +1,124 @@
+name: Radarix V2 Tum Piyasa Testi
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        type: choice
+        options: [live, telegram]
+        default: telegram
+permissions:
+  contents: read
+concurrency:
+  group: radarix-market-preview
+  cancel-in-progress: false
+jobs:
+  market:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 -m pip install matplotlib==3.10.8 pyyaml==6.0.2
+      - name: Tum spot USDT piyasasi
+        env:
+          MODE: ${{ inputs.mode }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          python3 - <<'PYTHON'
+          import os, sys, types, time, json, textwrap, yaml
+          from pathlib import Path
+          from urllib.request import Request, urlopen
+          from urllib.error import HTTPError
+          from urllib.parse import urlencode
+          from collections import Counter
+          from datetime import datetime, timezone, timedelta
+
+          def load_engine():
+              path=Path(".github/workflows/radarix-smart-signal-preview.yml")
+              doc=yaml.safe_load(path.read_text())
+              step=next(s for s in doc["jobs"]["preview"]["steps"] if s.get("name")=="Smart radar")
+              src=step["run"].split("python3 - <<'PYTHON'\n",1)[1].rsplit("\nPYTHON",1)[0]
+              engine=types.ModuleType("radarix_engine")
+              sys.modules[engine.__name__]=engine
+              exec(compile(textwrap.dedent(src),str(path),"exec"),engine.__dict__)
+              return engine
+
+          def symbols(engine):
+              url=engine.BASE+"exchangeInfo"
+              with urlopen(Request(url,headers={"User-Agent":"Radarix-preview"}),timeout=20) as f:
+                  data=json.load(f)
+              names=sorted({s["symbol"] for s in data["symbols"] if s["status"]=="TRADING" and s["quoteAsset"]=="USDT" and s.get("isSpotTradingAllowed") is True})
+              if not names: raise RuntimeError("Spot USDT listesi bos")
+              return names
+
+          def message(text):
+              token=os.environ.get("TELEGRAM_BOT_TOKEN","")
+              chat=os.environ.get("TELEGRAM_CHAT_ID","")
+              if not token or not chat: raise SystemExit("Telegram secrets eksik")
+              try:
+                  with urlopen(Request("https://api.telegram.org/bot"+token+"/sendMessage",data=urlencode({"chat_id":chat,"text":text}).encode()),timeout=30) as f:
+                      if not json.load(f).get("ok"): raise ValueError()
+              except Exception:
+                  raise SystemExit("Telegram metin gonderimi basarisiz") from None
+
+          def scan(engine,names,mode):
+              count=Counter(); candidates=[]; errors=0; stopped=False; scanned=0
+              priority={"AL ADAYI":5,"BİRİKİM ADAYI":4,"TAKİP ADAYI":3,"TUZAK ŞÜPHESİ":2,"DAĞITIM ADAYI":1}
+              deadline=time.monotonic()+35*60
+              started=datetime.now(timezone(timedelta(hours=3)))
+              for symbol in names:
+                  if time.monotonic()>deadline:
+                      stopped=True
+                      break
+                  try:
+                      bars={}
+                      for tf in engine.TFS:
+                          time.sleep(.25)
+                          bars[tf]=engine.fetch(symbol,tf)
+                      d={tf:engine.inspect(r) for tf,r in bars.items()}
+                      status=engine.decide(d)
+                  except Exception as e:
+                      errors+=1
+                      print(symbol,"Veri hatasi:",type(e).__name__,flush=True)
+                      if isinstance(e,HTTPError) and e.code in (403,418,429,451):
+                          stopped=True
+                          break
+                      if errors>=10 and scanned==0:
+                          stopped=True
+                          break
+                      continue
+                  scanned+=1
+                  count[status]+=1
+                  print(symbol,status,flush=True)
+                  if status in priority:
+                      score=sum(r["acc"] for r in d.values())
+                      candidates.append((priority[status],score,symbol,status,bars["15m"],d))
+              candidates.sort(key=lambda r:(-r[0],-r[1],r[2]))
+              end=datetime.now(timezone(timedelta(hours=3)))
+              partial=stopped or scanned!=len(names)
+              summary=("RADARIX | TÜM PİYASA TESTİ\n"
+                       +started.strftime("%d.%m.%Y %H:%M")+"–"+end.strftime("%H:%M")+" TSİ\n"
+                       +("EKSİK TARAMA" if partial else "Tarama tamamlandı")+"\n"
+                       +f"Analiz: {scanned}/{len(names)} | Veri hatası: {errors}\n"
+                       +f"İncelenemeyen: {len(names)-scanned}\n"
+                       +"\n".join(f"{k}: {v}" for k,v in sorted(count.items()))
+                       +"\n"+("Öne çıkanlar: "+", ".join(s+" ("+status+")" for _,_,s,status,_,_ in candidates[:5]) if candidates else ("İncelenen veride uygun aday yok." if scanned else "Başarılı analiz yok; karar verilemedi."))
+                       +"\nEn fazla 5 görsel. Kapalı mumlar; deneysel analiz, başarı garantisi yok.")
+              print(summary,flush=True)
+              if mode=="telegram":
+                  message(summary)
+                  for _,_,symbol,status,bars,d in candidates[:5]:
+                      engine.send(engine.render(symbol,bars,d,status),symbol+" | "+status+" | Deneysel analiz")
+                      time.sleep(1.1)
+              return not partial
+
+          if __name__=="__main__":
+              engine=load_engine()
+              engine.demo()
+              names=symbols(engine)
+              print("Aktif spot USDT çiftleri:",len(names),flush=True)
+              if not scan(engine,names,os.environ.get("MODE","live")):
+                  raise SystemExit("Eksik tarama: loglari kontrol edin.")
+          PYTHON
