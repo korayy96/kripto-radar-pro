@@ -1,0 +1,108 @@
+name: Radarix V2 Coin Sorgu Testi
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: radarix-coin-query-preview
+  cancel-in-progress: false
+jobs:
+  query:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 -m pip install matplotlib==3.10.8 PyYAML==6.0.3
+      - name: Coin sorgu dinleyicisi
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          python3 -u - <<'PY'
+          import os, re, time, json, types, sys, yaml
+          from urllib.request import Request, urlopen
+          from urllib.error import HTTPError
+
+          path=".github/workflows/radarix-fast-market-preview.yml"
+          wf=yaml.safe_load(open(path,encoding="utf-8"))
+          src=next(s["run"] for s in wf["jobs"]["market"]["steps"] if s.get("name")=="Hizli tarama ve son fiyat kontrolu").splitlines()
+          fast=types.ModuleType("radarix_fast")
+          sys.modules[fast.__name__]=fast
+          exec(compile("\n".join(src[1:-1]),path,"exec"),fast.__dict__)
+          TOKEN=os.getenv("TELEGRAM_BOT_TOKEN","")
+          CHAT=os.getenv("TELEGRAM_CHAT_ID","")
+          HELP="Coin sorgusu: /BMT, /HEMI, /BTC veya COMP/USDT. Sadece spot USDT. Deneysel analiz."
+
+          def api(method, **values):
+              try:
+                  req=Request("https://api.telegram.org/bot"+TOKEN+"/"+method,data=json.dumps(values).encode(),headers={"Content-Type":"application/json"})
+                  with urlopen(req,timeout=25) as f: result=json.load(f)
+                  if not result.get("ok"): raise RuntimeError("Telegram API reddetti")
+                  return result["result"]
+              except HTTPError as err:
+                  raise RuntimeError("Telegram HTTP "+str(err.code)) from None
+              except Exception:
+                  raise RuntimeError("Telegram baglanti hatasi") from None
+
+          def say(text):
+              api("sendMessage",chat_id=CHAT,text=text)
+
+          def symbol(text):
+              t=text.strip().upper().lstrip("/").split("@")[0].replace("/","")
+              if t in ("START","HELP","YARDIM"): return None
+              if not re.fullmatch(r"[A-Z0-9]{1,24}",t): return None
+              return t if t.endswith("USDT") and t!="USDT" else t+"USDT"
+
+          def report(s):
+              info=fast.api("exchangeInfo",symbol=s)
+              if not any(v["symbol"]==s and v["status"]=="TRADING" and v["quoteAsset"]=="USDT" and v.get("isSpotTradingAllowed") is True for v in info["symbols"]):
+                  raise ValueError("Aktif spot USDT degil")
+              status,rows,d,close=fast.inspect(s)
+              x=d["15m"]
+              base=x["c"]
+              try:
+                  p,ts,seen=fast.quote(s)
+                  drift=p/base-1
+                  fresh=close==fast.ms()//900000*900000 and abs(drift)<=fast.MAX_DRIFT
+                  price=[f"Son işlem: {p:.7g} USDT ({fast.stamp(ts)})",f"Kontrol: {fast.stamp(seen)} TSİ | Fark %{drift*100:+.2f}"]
+              except (ValueError,KeyError,IndexError,TypeError,OSError,RuntimeError):
+                  fresh=False
+                  price=["Son işlem fiyatı doğrulanamadı."]
+              label=status if fresh else "YENİDEN KONTROL GEREKLİ"
+              lines=[s+" | "+label,f"Mum: {base:.7g} USDT ({fast.stamp(close)})"]+price
+              if not fresh:
+                  lines.append("Son kapalı mum değerlendirmesi: "+status+" (güncel sinyal değil)")
+              lines.append(f"Destek {x['support']:.7g} | Direnç {x['resistance']:.7g}")
+              for t,v in d.items():
+                  buy="Veri yok" if v["buy"] is None else f"%{v['buy']*100:.1f}"
+                  lines.append(f"{t}: Birikim {v['acc']}/5 | Alım {buy} | Hacim {v['volume']:.2f}x")
+              lines+=["Düşen trend kırılımı: "+("Var" if x["broken"] else "Yok"),"Tuzak şüphesi: "+("Var" if x["fake"] or d["1h"]["fake"] else "Bu kuralla saptanmadı"),"Deneysel analiz. Puan başarı olasılığı veya balina alımı kanıtı değildir."]
+              fast.e.send(fast.picture(s,rows,d,label,close),"\n".join(lines))
+
+          def main():
+              if not TOKEN or not CHAT: raise RuntimeError("Telegram secrets eksik")
+              if api("getWebhookInfo").get("url"): raise RuntimeError("Webhook aktif; mevcut ayar degistirilmedi")
+              started=int(time.time())
+              deadline=time.monotonic()+600
+              say("RADARIX coin sorgu testi açık (10 dakika). "+HELP)
+              offset=None; count=0
+              while time.monotonic()<deadline and count<10 and not fast.STOP.is_set():
+                  args=dict(timeout=10,limit=20,allowed_updates=["message"])
+                  if offset is not None: args["offset"]=offset
+                  for u in api("getUpdates",**args):
+                      msg=u.get("message",{})
+                      if str(msg.get("chat",{}).get("id"))==CHAT and msg.get("chat",{}).get("type")=="private" and msg.get("date",0)>=started and isinstance(msg.get("text"),str):
+                          s=symbol(msg["text"])
+                          if not s: say(HELP)
+                          else:
+                              count+=1
+                              try: report(s)
+                              except (ValueError,KeyError,IndexError,TypeError,HTTPError,TimeoutError,OSError,RuntimeError):
+                                  say(s+" için geçerli/güncel mum verisi alınamadı. Sinyal üretilmedi.")
+                      offset=u["update_id"]+1
+                      if count>=10 or time.monotonic()>=deadline: break
+              say("RADARIX coin sorgu testi kapandı. Yeniden başlatmak için GitHub Actions'ı kullan.")
+          if __name__=="__main__": main()
+          PY
