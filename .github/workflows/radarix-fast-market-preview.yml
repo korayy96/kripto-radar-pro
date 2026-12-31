@@ -1,0 +1,189 @@
+name: Radarix V2 Hizli Piyasa Testi
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        type: choice
+        options: [live, telegram]
+        default: telegram
+permissions:
+  contents: read
+concurrency:
+  group: radarix-market-preview
+  cancel-in-progress: false
+jobs:
+  market:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 -m pip install matplotlib==3.10.8 PyYAML==6.0.3
+      - name: Hizli tarama ve son fiyat kontrolu
+        env:
+          MODE: ${{ inputs.mode }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          python3 -u - <<'PY'
+          import os, sys, time, json, math, types, yaml, threading, io
+          from datetime import datetime, timezone, timedelta
+          from urllib.request import Request,urlopen
+          from urllib.parse import urlencode
+          from urllib.error import HTTPError
+          from concurrent.futures import ThreadPoolExecutor, as_completed
+          from collections import Counter
+
+          path=".github/workflows/radarix-smart-signal-preview.yml"
+          doc=yaml.safe_load(open(path,encoding="utf-8"))
+          src=next(s["run"] for s in doc["jobs"]["preview"]["steps"] if s.get("name")=="Smart radar").splitlines()
+          e=types.ModuleType("radarix_engine")
+          sys.modules[e.__name__]=e
+          exec(compile("\n".join(src[1:-1]),path,"exec"),e.__dict__)
+          TZ=timezone(timedelta(hours=3))
+          TFS=e.TFS
+          STOP=threading.Event()
+          lock=threading.Lock()
+          last=0.0
+          interval=.125
+          weight_limit=0
+          deadline=float("inf")
+          MAX_DRIFT=.01
+          priority={"AL ADAYI":5,"BİRİKİM ADAYI":4,"TAKİP ADAYI":3,"TUZAK ŞÜPHESİ":2,"DAĞITIM ADAYI":1}
+
+          def stamp(ms):
+              return datetime.fromtimestamp(ms/1000,TZ).strftime("%H:%M:%S")
+          def ms(): return int(time.time()*1000)
+
+          def api(endpoint,**params):
+              global last
+              with lock:
+                  if STOP.is_set() or time.monotonic()>deadline: raise RuntimeError("Tarama durduruldu")
+                  time.sleep(max(0,last+interval-time.monotonic()))
+                  if STOP.is_set() or time.monotonic()>deadline: raise RuntimeError("Tarama durduruldu")
+                  last=time.monotonic()
+              try:
+                  url=e.BASE+endpoint+"?"+urlencode(params)
+                  with urlopen(Request(url,headers={"User-Agent":"Radarix-fast-test"}),timeout=10) as f:
+                      result=json.load(f)
+                      used=f.headers.get("X-MBX-USED-WEIGHT-1M")
+                      if used and weight_limit and int(used)>=weight_limit*.75:
+                          STOP.set()
+                          raise RuntimeError("API guvenlik siniri")
+                      return result
+              except HTTPError as err:
+                  if err.code in (403,418,429,451): STOP.set()
+                  raise
+
+          def fetch(s,tf,cutoff):
+              m=TFS[tf]*60000; end=cutoff//m*m-1
+              raw=api("klines",symbol=s,interval=tf,limit=100,endTime=end)
+              if not isinstance(raw,list) or len(raw)<80 or int(raw[-1][6])!=end: raise ValueError("Eski veya eksik mum")
+              if any(int(r[6])-int(r[0])!=m-1 for r in raw) or any(int(y[0])-int(x[0])!=m for x,y in zip(raw,raw[1:])): raise ValueError("Mum araligi")
+              rows=[e.Bar(*[float(r[i]) for i in (1,2,3,4,7,10,5)]) for r in raw]
+              if any(not all(math.isfinite(x) for x in vars(r).values()) or not 0<r.l<=min(r.o,r.c)<=max(r.o,r.c)<=r.h or not 0<=r.b<=r.q or r.v<0 for r in rows): raise ValueError("Gecersiz mum")
+              return rows,end+1
+
+          def inspect(s):
+              cutoff=ms()
+              raw={t:fetch(s,t,cutoff) for t in TFS}
+              d={t:e.inspect(raw[t][0]) for t in TFS}
+              if any(raw[t][1]!=ms()//(TFS[t]*60000)*(TFS[t]*60000) for t in TFS): raise ValueError("Mum yenilendi")
+              return e.decide(d),raw["15m"][0],d,raw["15m"][1]
+
+          def quote(s):
+              trade=api("trades",symbol=s,limit=1)[-1]
+              p=float(trade["price"]); ts=int(trade["time"]); observed=ms()
+              if not math.isfinite(p) or p<=0 or not 0<=observed-ts<=60000: raise ValueError("Son islem eski")
+              return p,ts,observed
+
+          def fresh(old,new,close,base,p,now):
+              return old==new and new in priority and close==now//900000*900000 and base>0 and abs(p/base-1)<=MAX_DRIFT
+
+          def picture(s,rows,d,status,close):
+              x=d["15m"]; fig,ax=e.plt.subplots(figsize=(8,5.5),facecolor="#0b1423")
+              try:
+                  fig.subplots_adjust(left=.09,right=.88,top=.69,bottom=.16)
+                  fig.text(.09,.94,"RADARIX  /  HIZLI SPOT",color="#73caff",fontsize=13,weight="bold")
+                  fig.text(.09,.86,s+"  |  "+f"{x['c']:.7g} USDT",color="white",fontsize=20,weight="bold")
+                  fig.text(.09,.77,status,color="#49dca8" if status=="AL ADAYI" else "#f3c46d",fontsize=16,weight="bold")
+                  ax.set_facecolor("#152338")
+                  for i,r in enumerate(rows[-32:]):
+                      col="#49dca8" if r.c>=r.o else "#f67688"
+                      ax.vlines(i,r.l,r.h,color=col,linewidth=1.5)
+                      ax.add_patch(e.Rectangle((i-.33,min(r.o,r.c)),.66,max(abs(r.c-r.o),x["c"]*.00003),color=col))
+                  for k,col,label in [("support","#49dca8","Destek"),("resistance","#f67688","Direnç")]:
+                      ax.axhline(x[k],ls="--",color=col,label=f"{label} {x[k]:.7g}")
+                  ax.set_xlim(-1,32); ax.set_xticks([]); ax.yaxis.tick_right()
+                  ax.tick_params(colors="white"); ax.legend(facecolor="#152338",labelcolor="white")
+                  for sp in ax.spines.values(): sp.set_visible(False)
+                  fig.text(.09,.08,"15 dk | Son mum kapanışı: "+stamp(close)+" TSİ",color="#cad6e7",fontsize=12)
+                  fig.text(.09,.035,"Son işlem fiyatı mesajda • Deneysel analiz",color="#cad6e7",fontsize=10)
+                  buf=io.BytesIO(); fig.savefig(buf,format="png",dpi=150,facecolor=fig.get_facecolor())
+                  return buf.getvalue()
+              finally: e.plt.close(fig)
+
+          def message(text):
+              token=os.getenv("TELEGRAM_BOT_TOKEN",""); chat=os.getenv("TELEGRAM_CHAT_ID","")
+              if not token or not chat: raise SystemExit("Telegram secrets eksik")
+              try:
+                  with urlopen(Request("https://api.telegram.org/bot"+token+"/sendMessage",data=urlencode({"chat_id":chat,"text":text}).encode()),timeout=25) as f:
+                      if not json.load(f).get("ok"): raise ValueError()
+              except Exception: raise SystemExit("Telegram mesaj hatasi") from None
+
+          def main():
+              global deadline,weight_limit,interval
+              started=time.monotonic()
+              deadline=started+660
+              mode=os.getenv("MODE","live")
+              e.demo()
+              info=api("exchangeInfo")
+              limits=[r["limit"] for r in info.get("rateLimits",[]) if r["rateLimitType"]=="REQUEST_WEIGHT" and r["interval"]=="MINUTE" and r["intervalNum"]==1]
+              if not limits: raise RuntimeError("API limit bilgisi yok")
+              weight_limit=min(limits)
+              interval=max(.125,120/(weight_limit*.25))
+              names=sorted({s["symbol"] for s in info["symbols"] if s["status"]=="TRADING" and s["quoteAsset"]=="USDT" and s.get("isSpotTradingAllowed") is True})
+              if not names: raise RuntimeError("Aktif spot USDT yok")
+              count=Counter(); candidates=[]; errors=0
+              with ThreadPoolExecutor(max_workers=6) as pool:
+                  jobs={pool.submit(inspect,s):s for s in names}
+                  for f in as_completed(jobs):
+                      s=jobs[f]
+                      try:
+                          status,rows,d,close=f.result()
+                          count[status]+=1
+                          if status in priority: candidates.append((priority[status],sum(v["acc"] for v in d.values()),s,status))
+                          print(s,status)
+                      except Exception as err:
+                          errors+=1
+                          if not STOP.is_set(): print(s,"Veri hatasi",type(err).__name__)
+              scanned=sum(count.values())
+              scan_seconds=time.monotonic()-started
+              candidates.sort(key=lambda x:(-x[0],-x[1],x[2]))
+              sent=0; rejected=0
+              for _,_,s,old in candidates[:15]:
+                  if sent>=5 or STOP.is_set() or time.monotonic()>deadline: break
+                  try:
+                      status,rows,d,close=inspect(s)
+                      image=picture(s,rows,d,status,close)
+                      p,ts,seen=quote(s)
+                      base=d["15m"]["c"]
+                      if not fresh(old,status,close,base,p,ms()) or ms()-seen>5000:
+                          rejected+=1; print(s,"Yeniden kontrol: elendi"); continue
+                      x=d["15m"]
+                      lines=[s+" | "+status,f"Mum: {base:.7g} USDT ({stamp(close)})",f"Son işlem: {p:.7g} USDT ({stamp(ts)})",f"Fiyat kontrolü: {stamp(seen)} TSİ | Fark %{(p/base-1)*100:+.2f}",f"Destek {x['support']:.7g} | Direnç {x['resistance']:.7g}"]
+                      for t,v in d.items(): lines.append(f"{t}: Birikim {v['acc']}/5 | Alım %{v['buy']*100:.1f} | Hacim {v['volume']:.2f}x")
+                      lines.append("Deneysel analiz. Fiyat, gerçekleşen işlem veya kazanç garantisi değildir.")
+                      caption="\n".join(lines)
+                  except Exception as err:
+                      rejected+=1; print(s,"Yeniden kontrol hatasi",type(err).__name__); continue
+                  print(caption)
+                  if mode=="telegram": e.send(image,caption)
+                  sent+=1
+              summary="RADARIX | HIZLI TEST\n"+f"Analiz {scanned}/{len(names)} | Hata {errors}\nTarama: {scan_seconds:.0f} sn | Aday: {len(candidates)}\n"+f"Yeniden kontrol: {sent} geçti, {rejected} elendi.\n"+f"Gönderilen: {sent if mode=='telegram' else 0} (en fazla 5)\n"+"\n".join(f"{k}: {v}" for k,v in sorted(count.items()))+"\n"+("EKSİK TARAMA" if scanned!=len(names) or STOP.is_set() else "Tarama tamamlandı")
+              print(summary)
+              if mode=="telegram": message(summary)
+              if scanned!=len(names) or STOP.is_set(): raise SystemExit("Eksik tarama")
+          if __name__=="__main__": main()
+          PY
