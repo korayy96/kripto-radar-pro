@@ -1,0 +1,59 @@
+name: Radarix Otomatik AL
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '7,37 * * * *'
+permissions:
+  contents: read
+concurrency:
+  group: radarix-market-preview
+  cancel-in-progress: false
+jobs:
+  radar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 -m pip install matplotlib==3.10.8 PyYAML==6.0.3
+      - name: Otomatik spot tarama
+        env:
+          MODE: telegram
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          python3 -u - <<'PY'
+          import os, sys, types, yaml
+          path = ".github/workflows/radarix-fast-market-preview.yml"
+          with open(path, encoding="utf-8") as f:
+              doc = yaml.safe_load(f)
+          step = next(s for s in doc["jobs"]["market"]["steps"]
+                      if s.get("name") == "Hizli tarama ve son fiyat kontrolu")
+          lines = step["run"].splitlines()
+          assert lines[0] == "python3 -u - <<'PY'" and lines[-1] == "PY"
+          m = types.ModuleType("radarix_auto")
+          sys.modules[m.__name__] = m
+          exec(compile("\n".join(lines[1:-1]), path, "exec"), m.__dict__)
+          assert "AL ADAYI" in m.priority
+          m.priority = {"AL ADAYI": 5}
+          send_photo, send_text = m.e.send, m.message
+          sent = []
+
+          def alert(image, caption):
+              if not caption.splitlines()[0].endswith(" | AL ADAYI"):
+                  raise RuntimeError("Beklenmeyen sinyal")
+              send_photo(image, "RADARIX | OTOMATIK SPOT\n" + caption)
+              sent.append(True)
+
+          def summary(text):
+              if sent or os.getenv("GITHUB_EVENT_NAME") == "workflow_dispatch":
+                  send_text(text.replace("HIZLI TEST", "OTOMATIK AL")
+                            .replace("Aday:", "AL adayı:"))
+
+          m.e.send = alert
+          m.message = summary
+          assert os.getenv("TELEGRAM_BOT_TOKEN")
+          assert os.getenv("TELEGRAM_CHAT_ID", "").strip().isdigit()
+          m.main()
+          PY
