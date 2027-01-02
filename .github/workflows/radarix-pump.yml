@@ -1,0 +1,27 @@
+name: Radarix Pump Radarı
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 * * * *'
+    - cron: '5 6,10,17 * * *'
+permissions:
+  contents: read
+concurrency:
+  group: radarix-pump
+  cancel-in-progress: false
+jobs:
+  pump:
+    runs-on: ubuntu-latest
+    timeout-minutes: 9
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 -m pip install matplotlib==3.10.8 PyYAML==6.0.3
+      - name: Pump radar geçmiş karşılaştırma
+        env:
+          MODE: telegram
+          PUMP_DAILY: ${{ github.event.schedule == '5 6,10,17 * * *' }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python3 -u radarix_web.py --pump-scan
