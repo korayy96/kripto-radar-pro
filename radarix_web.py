@@ -724,7 +724,7 @@ def render_report(s,rows,d,status,close,quote=None,ratio=None,extra=None,demo=Fa
     x=d["15m"]; price=x["c"]; tol=max(x["a"]*.35,price*.001)
     levels=liquidity_v4(rows,tol,quote[0] if quote else None)
     reactions=[reaction_details(rows,x[k],tol,side) for k,side in (("support",True),("resistance",False))]
-    found=detect(rows); pattern=max(found,key=lambda f:(f["state"].startswith("Teyit"),f["points"][-1][0])) if found else None
+    found=structures(rows); pattern=max(found,key=lambda f:(f["state"].startswith("Teyit"),f["points"][-1][0])) if found else None
     bg="#020b16"; green="#29ff8a"; red="#ff526c"; cyan="#26e9ff"; amber="#ffcf43"; purple="#df63ff"; white="#f4fbff"; muted="#b5c9d8"
     fig=plt.figure(figsize=(10,25),facecolor=bg)
     Y=lambda v:(4+17*v+(4 if v>=.815 else 0))/25
@@ -879,6 +879,180 @@ def render_report(s,rows,d,status,close,quote=None,ratio=None,extra=None,demo=Fa
         buf=io.BytesIO();fig.savefig(buf,format="png",dpi=160,facecolor=bg);return buf.getvalue()
     finally:plt.close(fig)
 
+# V8: additional closed-candle chart structures; geometry is heuristic.
+def structures(rows):
+    out=detect(rows)
+    if len(rows)<40:return out
+    n=len(rows);c=rows[-1].c;a=max(atr(rows),c*.0005);tol=max(.6*a,c*.002)
+    pts=pivots(rows)
+    def emit(name,side,upper,lower,shape):
+        if upper-lower<tol or not lower>0 or not all(math.isfinite(z) for z in (upper,lower)):return
+        if not lower-2*a<=c<=upper+2*a:return
+        target=upper if side==1 else lower if side==-1 else None
+        invalid=lower if side==1 else upper if side==-1 else None
+        # A completed breakout must have two successive closes beyond a fixed boundary.
+        state="Oluşum adayı"
+        if target is not None and all(side*(r.c-target)>tol*.2 for r in rows[-2:]):
+            if any(side*(r.c-target)<=tol*.2 for r in rows[-5:-2]):state="Teyit (iki kapanış)"
+            else:return
+        elif target is not None and side*(c-target)<-max(3*a,(upper-lower)*.9):return
+        out.append(dict(name=name,side=side,state=state,level=target,invalid=invalid,points=shape))
+    for span in (24,40,60):
+        start=n-span
+        window=[p for p in pts if p[0]>=start and p[0]<n-2]
+        hi=[p for p in window if p[1]=="H"];lo=[p for p in window if p[1]=="L"]
+        if len(hi)<3 or len(lo)<3:continue
+        if min(hi[-1][0],lo[-1][0])<n-18:continue
+        def fit(pp):
+            xx=[z[0] for z in pp];yy=[z[2] for z in pp];mx=statistics.mean(xx);my=statistics.mean(yy)
+            slope=sum((x-mx)*(y-my) for x,y in zip(xx,yy))/sum((x-mx)**2 for x in xx)
+            intercept=my-slope*mx
+            return slope,intercept,max(abs(y-(slope*x+intercept)) for x,y in zip(xx,yy))
+        sh,bh,eh=fit(hi);sl,bl,el=fit(lo)
+        if max(eh,el)>1.15*tol:continue
+        u=sh*(n-1)+bh;l=sl*(n-1)+bl
+        old_u=sh*start+bh;old_l=sl*start+bl
+        width=u-l;old=old_u-old_l
+        if width<=tol or old<=tol:continue
+        dh=sh*span;dl=sl*span;flat=1.5*tol
+        # Check prices mostly stay inside fitted structure before last two bars.
+        interior=rows[start:n-2]
+        if sum(r.h<=sh*i+bh+2*tol and r.l>=sl*i+bl-2*tol for i,r in enumerate(interior,start))/len(interior)<.85:continue
+        if width<old*.8:
+            if abs(dh)<=flat and dl>flat:name,side="Yükselen üçgen",1
+            elif dh< -flat and abs(dl)<=flat:name,side="Alçalan üçgen",-1
+            elif dh< -flat and dl>flat:name,side="Simetrik üçgen",0
+            elif dh>flat and dl>dh+tol:name,side="Yükselen kama",-1
+            elif dl< -flat and dh<dl-tol:name,side="Düşen kama",1
+            else:continue
+        elif abs(width-old)<=max(2*tol,old*.25):
+            if abs(dh)<=flat and abs(dl)<=flat:name,side="Yatay dikdörtgen",0
+            elif dh>flat and dl>flat:name,side="Yükselen kanal",0
+            elif dh< -flat and dl< -flat:name,side="Düşen kanal",0
+            else:continue
+            if start>=10:
+                impulse=rows[start].c-rows[start-10].c
+                if abs(impulse)>max(4*a,old*2) and (impulse>0 and dh<0 and dl<0 or impulse<0 and dh>0 and dl>0):
+                    name,side=("Boğa bayrağı",1) if impulse>0 else ("Ayı bayrağı",-1)
+        else:continue
+        emit(name,side,u,l,window)
+    # Cup-and-handle, with mirror case. Rounded base and shallow pullback.
+    for side in (1,-1):
+        pp=[(i,t,v*side) for i,t,v in pts]
+        rim_type="H" if side==1 else "L"
+        opposite="L" if side==1 else "H"
+        for k in range(len(pp)-3):
+            i,t,left=pp[k]
+            if t!=rim_type or n-i>85:continue
+            for j in range(k+2,len(pp)-1):
+                r,t2,right=pp[j]
+                if t2!=rim_type or not 15<=r-i<=65 or not 4<=n-1-r<=18:continue
+                if abs(left-right)>max(2*tol,c*.015):continue
+                mid=[z for z in pp[k+1:j] if z[1]==opposite]
+                if not mid:continue
+                m,_,bottom=min(mid,key=lambda z:z[2])
+                depth=min(left,right)-bottom
+                if depth<max(4*a,c*.025) or not .25< (m-i)/(r-i)<.75:continue
+                values=[side*x.c for x in rows[i:r+1]]
+                # U-shaped: some time near base, not just a V-shaped spike.
+                if sum(v<=bottom+.40*depth for v in values)<max(3,int(len(values)*.18)):continue
+                handle=[z for z in pp[j+1:] if z[1]==opposite]
+                if not handle:continue
+                h,_,pull=min(handle,key=lambda z:z[2])
+                if not .10*depth<=right-pull<=.55*depth or n-1-h>12:continue
+                u=max(left,right);lower=pull
+                if side==-1:u,lower=-lower,-u
+                emit("Fincan-kulp" if side==1 else "Ters fincan-kulp",side,u,lower,[pts[k],(m,opposite,bottom*side),pts[j],(h,opposite,pull*side)])
+    unique={}
+    for p in out:
+        old=unique.get(p["name"])
+        if old is None or (p["state"].startswith("Teyit"),p["points"][-1][0])>(old["state"].startswith("Teyit"),old["points"][-1][0]):unique[p["name"]]=p
+    return list(unique.values())
+
+def daily_smas(raw,end):
+    day=86400000
+    if not isinstance(raw,list) or not raw or int(raw[-1][6])!=end:raise ValueError("Günlük kapanış eksik")
+    if any(int(r[6])-int(r[0])!=day-1 for r in raw) or any(int(y[0])-int(x[0])!=day for x,y in zip(raw,raw[1:])):raise ValueError("Günlük mum aralığı")
+    closes=[float(r[4]) for r in raw]
+    if any(not math.isfinite(x) or x<=0 for x in closes):raise ValueError("Günlük fiyat geçersiz")
+    return {n:statistics.mean(closes[-n:]) for n in (100,200) if len(closes)>=n}
+
+def daily_trend(s):
+    try:
+        end=q.fast.ms()//86400000*86400000-1
+        raw=q.fast.api("klines",symbol=s,interval="1d",limit=200,endTime=end)
+        result=daily_smas(raw,end)
+        if q.fast.ms()//86400000*86400000-1!=end:return {}
+        return result
+    except (OSError,ValueError,KeyError,TypeError,IndexError,RuntimeError):return {}
+
+def pattern_scan(s,rows):
+    result={"15 dk":structures(rows)}
+    for tf,label in (("1h","1 saat"),("4h","4 saat")):
+        try:
+            bars,_=q.fast.fetch(s,tf,q.fast.ms())
+            result[label]=structures(bars)
+        except (OSError,ValueError,KeyError,TypeError,IndexError,RuntimeError):result[label]=None
+    return result
+
+def confluence(pump,tape,patterns,fake=False):
+    # Distinct observations, not a calibrated score or trading instruction.
+    hist=None if pump is None else bool(pump["alert"] and not pump["already_ran"])
+    flow=None if not tape or not all(n in tape["windows"] for n in (5,15,60)) else tape_stage(tape)=="ALICI BASKISI ARTIYOR"
+    available=[x for x in patterns.values() if x is not None]
+    bullish=any(p["side"]==1 and p["state"].startswith("Teyit") for group in available for p in group)
+    bearish=any(p["side"]==-1 and p["state"].startswith("Teyit") for group in available for p in group)
+    pattern=True if bullish and not bearish else False if bearish or len(available)==3 else None
+    checks=[("Geçmiş pump benzerliği",hist),("Saniyelik alım ivmesi",flow),("Yükseliş formasyonu teyidi",pattern),("Tuzak şüphesi saptanmadı",not fake)]
+    state="SİNYAL UYUMU • İZLE" if all(v is True for _,v in checks) else "VERİ EKSİK" if any(v is None for _,v in checks) else "TEYİT BEKLENİYOR"
+    return state,checks
+
+def v8_panel(image,patterns,smas,ref,ref_label,pump,tape,fake):
+    # Extend the approved design, leaving its original sections untouched.
+    from PIL import Image
+    base=Image.open(io.BytesIO(image)).convert("RGB")
+    bg="#020b16";green="#29ff8a";red="#ff526c";cyan="#26e9ff";amber="#ffcf43";white="#f4fbff";muted="#b5c9d8"
+    fig=plt.figure(figsize=(10,6.0),facecolor=bg)
+    def text(x,y,t,c=white,sz=15,bold=False,ha="left"):
+        fig.text(x,y,t,color=c,fontsize=sz,weight="bold" if bold else "normal",ha=ha,va="center")
+    def panel(y,h,c):
+        fig.add_artist(FancyBboxPatch((.035,y),.93,h,boxstyle="round,pad=.003,rounding_size=.012",transform=fig.transFigure,facecolor="#081a27",edgecolor=c,linewidth=2.2))
+    try:
+        panel(.65,.33,cyan);text(.06,.94,"FORMASYON RADARI",cyan,24,True)
+        text(.94,.94,"Kapalı mumlar",muted,13,False,"right")
+        for j,(tf,ps) in enumerate(patterns.items()):
+            y=.865-j*.085
+            text(.06,y,tf,white,16,True)
+            labels=[] if not ps else sorted(ps,key=lambda a:a["state"].startswith("Teyit"),reverse=True)
+            desc="Veri yok" if ps is None else "Belirgin aday yok" if not labels else " • ".join(x["name"]+(" ✓" if x["state"].startswith("Teyit") else " (aday)") for x in labels[:2])
+            if len(labels)>2:desc+=f" +{len(labels)-2}"
+            text(.23,y,desc,green if labels and labels[0]["state"].startswith("Teyit") else muted,14,True)
+        text(.06,.669,"✓ iki kapanış kuralı • Aday, teyit değildir",muted,10)
+        panel(.32,.30,amber);text(.06,.58,"100 / 200 GÜNLÜK ORTALAMA (SMA)",amber,21,True)
+        text(.06,.53,"Referans: "+ref_label+" • "+fmt(ref),muted,12)
+        for j,n in enumerate((100,200)):
+            y=.47-j*.085;v=smas.get(n)
+            text(.06,y,f"SMA {n}",white,17,True)
+            if v is None or not ref:text(.26,y,"Yeterli doğrulanmış günlük veri yok",muted,14)
+            else:
+                change=(ref/v-1)*100
+                text(.26,y,fmt(v),white,17,True);text(.94,y,f"{change:+.2f}%  "+("ÜSTÜNDE" if change>0 else "ALTINDA" if change<0 else "EŞİT"),green if change>0 else red if change<0 else amber,16,True,"right")
+        text(.06,.34,"Günlük kapanış ortalamaları (UTC) • Trend bağlamı; tek başına AL/SAT değil",muted,10)
+        panel(.015,.275,green);state,checks=confluence(pump,tape,patterns,fake)
+        text(.06,.256,"RADARIX • ÇAPRAZ TEYİT",green,21,True)
+        text(.94,.256,state,amber,12,True,"right")
+        for j,(name,value) in enumerate(checks):
+            y=.207-j*.045;text(.06,y,name,white,12)
+            text(.94,y,"UYUMLU" if value is True else "UYUM YOK" if value is False else "VERİ YOK",green if value is True else red if value is False else amber,12,True,"right")
+        text(.06,.033,"Deneysel kural • Kazanç olasılığı değildir • Otomatik emir yok",muted,10)
+        buf=io.BytesIO();fig.savefig(buf,format="png",dpi=160,facecolor=bg)
+        extra=Image.open(buf).convert("RGB")
+        joined=Image.new("RGB",(base.width,base.height+extra.height),bg)
+        joined.paste(base,(0,0));joined.paste(extra,(0,base.height))
+        result=io.BytesIO();joined.save(result,format="PNG");return result.getvalue()
+    finally:plt.close(fig);base.close()
+
+
 def visual_report(s):
     fast=q.fast
     info=fast.api("exchangeInfo",symbol=s)
@@ -890,11 +1064,14 @@ def visual_report(s):
         snap=tape_snapshot(s,fast.ms())
         q.say(s+" | "+fast_caption(initial)+"\n"+tape_text(s,snap))
     pump=pump_query(s)
+    smas=daily_trend(s)
     extra=optional_5m(s)
     ratio=futures_ratio(s)
+    context=v10_context(s)
     status,rows,d,close=fast.inspect(s)
+    patterns=pattern_scan(s,rows)
     live,flows,flow_time,quote=fast_snapshot(s)
-    fresh=quote is not None and close==fast.ms()//900000*900000 and abs(quote[0]/d["15m"]["c"]-1)<=fast.MAX_DRIFT and fast.ms()-quote[2]<=5000
+    fresh=quote is not None and close==fast.ms()//900000*900000 and abs(quote[0]/d["15m"]["c"]-1)<=fast.MAX_DRIFT and 0<=fast.ms()-quote[2]<=5000 and 0<=fast.ms()-quote[1]<=5000
     label=status if fresh else "YENİDEN KONTROL GEREKLİ"
     if live and live["state"]!="İZLEME":
         label=live["state"]
@@ -902,6 +1079,8 @@ def visual_report(s):
         label="TUZAK ŞÜPHESİ / TEYİTSİZ"
     tape=tape_snapshot(s,fast.ms())
     image=render_report(s,rows,d,label,close,quote,ratio,extra,flows=flows,flow_time=flow_time,pump=pump,live=live,tape=tape)
+    image=v8_panel(image,patterns,smas,quote[0] if fresh else d["15m"]["c"],"Son işlem" if fresh else "15 dk kapanış",pump,tape,d["15m"]["fake"] or d["1h"]["fake"])
+    image=v10_panel(image,*context)
     caption=s+" | "+label+" (ölçüm anı)"
     caption+="\n15 dk kapanış: "+fmt(d["15m"]["c"])+" ("+fast.stamp(close)+" TSİ)"
     caption+="\n"+fast_caption(live)
@@ -909,6 +1088,484 @@ def visual_report(s):
     if not fresh:caption+="\nKapalı mum sinyali güncel AL/SAT olarak teyit edilmedi."
     caption+="\n"+pump_caption(pump)
     q.fast.e.send(image,caption[:1024])
+    if any(ps and len(ps)>2 for ps in patterns.values()):
+        detail=["Formasyon radarı • Tüm saptanan adaylar"]
+        for tf,ps in patterns.items():
+            detail.append(tf+": "+(", ".join(x["name"]+" ("+x["state"]+")" for x in ps) if ps else "Veri yok" if ps is None else "Belirgin aday yok"))
+        q.say("\n".join(detail)[:3500])
+
+# V9: market-wide abnormal executed spot trade monitor, independent of V8.
+from html.parser import HTMLParser
+from urllib.parse import urljoin, urlsplit, parse_qs
+from collections import OrderedDict
+MARKET_LOCK=threading.Lock()
+MARKET={}; MARKET_EXPECTED=set(); MARKET_NOTICE=OrderedDict()
+MARKET_QUEUE=queue.Queue(maxsize=100); MARKET_RECENT=deque(maxlen=60)
+NEWS_LOCK=threading.Lock()
+NEWS_RECENT=deque(maxlen=30); NEWS_STATUS={}
+MARKET_ENABLED=os.getenv("RADARIX_MARKET_RADAR")=="1"
+NEWS_ENABLED=os.getenv("RADARIX_NEWS_RADAR")=="1"
+
+def market_symbols(info):
+    return sorted({x["symbol"] for x in info["symbols"] if x.get("status")=="TRADING" and x.get("quoteAsset")=="USDT" and x.get("isSpotTradingAllowed") is True and re.fullmatch(r"[A-Z0-9]{1,32}USDT",x["symbol"])})
+
+class MarketFlow:
+    def __init__(self):
+        self.seq=None;self.start=0;self.last=0;self.bins=deque(maxlen=150);self.price=0
+    def ingest(self,e,now):
+        try:
+            ts=int(e["T"]);seq=int(e["a"]);p=float(e["p"]);v=p*float(e["q"]);maker=e["m"]
+            if e["e"]!="aggTrade" or type(maker) is not bool or not 0<=now-ts<=5000 or not all(math.isfinite(x) and x>0 for x in (p,v)):raise ValueError()
+        except (ValueError,KeyError,TypeError,OverflowError):
+            self.__init__();return None
+        if self.seq is not None and seq<=self.seq:return None
+        if self.seq is None or seq!=self.seq+1 or ts<self.last:
+            self.__init__();self.start=ts
+        self.seq=seq;self.last=ts;self.price=p;sec=ts//1000
+        while self.bins and self.bins[0][0]<sec-130:self.bins.popleft()
+        # Previous 120s excluding current 10s, avoid including the candidate in baseline.
+        if not self.bins or self.bins[-1][0]!=sec:self.bins.append([sec,0.,0.,0])
+        b=self.bins[-1];b[2 if maker else 1]+=v;b[3]+=1
+        if ts-self.start<120000 or v<10000:return None
+        old=[b for b in self.bins if sec-120<=b[0]<sec-9]
+        count=sum(b[3] for b in old);total=sum(b[1]+b[2] for b in old)
+        if count<30 or total<=0 or v<10*total/count:return None
+        recent=[b for b in self.bins if b[0]>=sec-9]
+        buy=sum(b[1] for b in recent);sell=sum(b[2] for b in recent)
+        return {"symbol":e["s"],"ts":ts,"price":p,"value":v,"side":"SATIŞ" if maker else "ALIM","multiple":v/(total/count),"buy":buy,"sell":sell}
+
+def market_ingest(e,now):
+    s=e.get("s")
+    with MARKET_LOCK:
+        if s not in MARKET_EXPECTED:return
+        hit=MARKET.setdefault(s,MarketFlow()).ingest(e,now)
+        if not hit:return
+        key=(s,hit["side"])
+        if now-MARKET_NOTICE.get(key,0)<300000:return
+        try:MARKET_QUEUE.put_nowait(hit)
+        except queue.Full:return
+        MARKET_NOTICE[key]=now;MARKET_NOTICE.move_to_end(key);MARKET_RECENT.append(hit)
+        while len(MARKET_NOTICE)>4000:MARKET_NOTICE.popitem(last=False)
+
+def market_shard(symbols,stop):
+    from websockets.sync.client import connect
+    url="wss://stream.binance.com:443/stream?streams="+"/".join(s.lower()+"@aggTrade" for s in symbols)
+    delay=2
+    while not stop.is_set():
+        try:
+            with connect(url,open_timeout=12,close_timeout=3,max_size=262144,max_queue=64) as ws:
+                delay=2
+                while not stop.is_set():
+                    try:msg=json.loads(ws.recv(timeout=15))
+                    except TimeoutError:continue
+                    e=msg.get("data",{})
+                    if e.get("e")=="serverShutdown":break
+                    if e.get("e")=="aggTrade" and e.get("s") in symbols:market_ingest(e,q.fast.ms())
+        except Exception:print("Piyasa akışı kesildi; yeniden bağlanıyor.",flush=True)
+        finally:
+            with MARKET_LOCK:
+                for s in symbols:MARKET.pop(s,None)
+        stop.wait(delay);delay=min(delay*2,60)
+
+def market_supervisor():
+    try:from websockets.sync.client import connect
+    except ImportError:print("Piyasa radarı: websockets eksik.",flush=True);return
+    active=[];stop=threading.Event();previous=[]
+    while True:
+        try:
+            symbols=market_symbols(q.fast.api("exchangeInfo"))
+            if not symbols:raise ValueError()
+            if symbols!=previous or not all(t.is_alive() for t in active):
+                stop.set()
+                for t in active:t.join(timeout=35)
+                if any(t.is_alive() for t in active):raise RuntimeError()
+                with MARKET_LOCK:
+                    MARKET.clear();MARKET_EXPECTED.clear();MARKET_EXPECTED.update(symbols)
+                stop=threading.Event();active=[]
+                for i in range(0,len(symbols),100):
+                    t=threading.Thread(target=market_shard,args=(set(symbols[i:i+100]),stop),daemon=True);t.start();active.append(t);time.sleep(.25)
+                previous=symbols
+            time.sleep(900)
+        except Exception:
+            print("Piyasa sembol listesi doğrulanamadı.",flush=True)
+            stop.set()
+            with MARKET_LOCK:MARKET_EXPECTED.clear();MARKET.clear()
+            previous=[];time.sleep(60)
+
+def market_status():
+    now=q.fast.ms()
+    with MARKET_LOCK:
+        expected=len(MARKET_EXPECTED); observed=sum(0<=now-x.last<=60000 for x in MARKET.values());fresh=sum(0<=now-x.last<=5000 and x.last-x.start>=120000 for x in MARKET.values())
+        recent=[x for x in MARKET_RECENT if 0<=now-x["ts"]<=3600000][-5:][::-1]
+    lines=f"Büyük işlem radarı: {'açık' if MARKET_ENABLED else 'kapalı'}\nSon 60 sn işlem gözlenen: {observed}/{expected} parite\nGüncel ve 120 sn geçmişi oluşan: {fresh}/{expected}\nİşlem görülmemesi veya veri eksiği, balina yok demek değildir."
+    if recent:lines+="\nSon 1 saat • saptanan örnekler:\n"+"\n".join(f"{x['symbol']} | {x['side']} {x['value']:,.0f} USDT | {q.fast.stamp(x['ts'])}" for x in recent)
+    return lines
+
+def market_message(hit):
+    b=hit["buy"];s=hit["sell"]
+    return (f"RADARIX • BÜYÜK {hit['side']} İŞLEMİ\n{hit['symbol']} | {q.fast.stamp(hit['ts'])} TSİ\n"
+        f"Gerçekleşen toplu işlem: {hit['value']:,.0f} USDT\nİşlem fiyatı: {fmt(hit['price'])}\n"
+        f"Önceki ortalama toplu işlem büyüklüğünün {hit['multiple']:.1f} katı\nSon 10 saniye: Alıcı %{100*b/(b+s):.1f} / Satıcı %{100*s/(b+s):.1f}\n"
+        "Binance Spot; balina kimliği veya gelecekteki fiyat doğrulanmış değildir.")
+
+def event_card(title,subtitle,lines,accent="#2aff96"):
+    from PIL import Image, ImageDraw, ImageFont
+    import matplotlib
+    import textwrap
+    f=Path(matplotlib.get_data_path())/"fonts/ttf"
+    regular=ImageFont.truetype(str(f/"DejaVuSans.ttf"),30)
+    bold=ImageFont.truetype(str(f/"DejaVuSans-Bold.ttf"),42)
+    small=ImageFont.truetype(str(f/"DejaVuSans.ttf"),23)
+    wrap=[]
+    for line in lines:
+        wrap.extend(textwrap.wrap(line,44,break_long_words=True) or [""])
+    height=295+len(wrap)*46
+    im=Image.new("RGB",(960,height),"#06111e");d=ImageDraw.Draw(im)
+    d.rounded_rectangle((20,20,940,height-20),radius=28,outline=accent,width=3,fill="#091b2a")
+    d.text((50,42),"RADARIX",font=bold,fill="#26e9ff")
+    d.text((50,110),title,font=regular,fill=accent)
+    d.text((50,156),subtitle,font=small,fill="#b5c9d8")
+    for i,line in enumerate(wrap):d.text((50,210+i*46),line,font=regular,fill="#f4fbff")
+    d.text((50,height-60),"Deneysel uyarı • Kazanç garantisi yok",font=small,fill="#b5c9d8")
+    buf=io.BytesIO();im.save(buf,format="PNG");return buf.getvalue()
+
+def market_sender():
+    while True:
+        hit=MARKET_QUEUE.get()
+        try:
+            if 0<=q.fast.ms()-hit["ts"]<=15000:
+                msg=market_message(hit);image=event_card("BÜYÜK "+hit["side"]+" İŞLEMİ",hit["symbol"]+" • "+q.fast.stamp(hit["ts"])+" TSİ",msg.splitlines()[2:], "#2aff96" if hit["side"]=="ALIM" else "#ff526c")
+                if 0<=q.fast.ms()-hit["ts"]<=15000:q.fast.e.send(image,msg[:1024])
+        except (Exception,SystemExit):print("Büyük işlem bildirimi gönderilemedi.",flush=True)
+        finally:MARKET_QUEUE.task_done()
+        time.sleep(3)
+
+# Public source page watch. A new observed link is not proof of its publication time.
+NEWS_SOURCES=(
+    ("Binance","https://www.binance.com/en/support/announcement/"),
+    ("Upbit","https://upbit.com/service_center/notice"),
+    ("Bithumb","https://feed.bithumb.com/notice"),
+    ("Coinbase Blog","https://www.coinbase.com/blog"),
+)
+def category(title):
+    t=title.casefold()
+    rules=[
+        ("DELIST / RİSK",r"delist|monitoring tag|trading support termination|거래지원 종료|거래 종료|유의종목|거래 유의"),
+        ("TOKEN YAKIMI",r"\btoken burn\b|\bburns?\b|\btoken burning\b|토큰 소각"),
+        ("TOKEN GERİ ALIMI",r"buyback|buy-back|repurchase|바이백"),
+        ("KİLİT AÇILIMI",r"token unlock|vesting|unlock schedule|락업"),
+        ("LİSTELEME DUYURUSU ADAYI",r"will list\b|new (spot )?listing|new trading pair|trading support (for|addition)|신규\s*거래\s*지원|거래지원 추가|마켓 추가"),
+        ("ORTAKLIK / YATIRIM",r"partnership|strategic investment|funding round|partners with|파트너십"),
+        ("AĞ GÜNCELLEMESİ",r"mainnet|network upgrade|hard fork|메인넷"),
+    ]
+    return next((name for name,pat in rules if re.search(pat,t)),None)
+
+def official_article(source,url):
+    u=urlsplit(url);host=u.hostname or "";p=u.path.rstrip("/")
+    if u.scheme!="https" or u.username or u.password or u.port not in (None,443):return False
+    if source=="Binance":return host in ("www.binance.com","binance.com") and bool(re.search(r"/support/announcement/(?:detail/[^/]+|[^/]+-[0-9a-f]{16,})$",p))
+    if source=="Upbit":return host in ("upbit.com","www.upbit.com") and p=="/service_center/notice" and bool(parse_qs(u.query).get("id"))
+    if source=="Bithumb":return host=="feed.bithumb.com" and bool(re.fullmatch(r"/notice/\d+",p))
+    if source=="Coinbase Blog":return host=="www.coinbase.com" and bool(re.fullmatch(r"/(?:[a-z]{2}-[a-z]{2}/)?blog/[^/]+",p))
+    return False
+
+class NewsLinks(HTMLParser):
+    def __init__(self,source,base):
+        super().__init__(convert_charrefs=True);self.source=source;self.base=base;self.link=None;self.words=[];self.entries={}
+    def handle_starttag(self,tag,attrs):
+        if tag=="a":
+            self.link=urljoin(self.base,dict(attrs).get("href",""));self.words=[]
+    def handle_data(self,data):
+        if self.link:self.words.append(data)
+    def handle_endtag(self,tag):
+        if tag=="a" and self.link:
+            title=" ".join(" ".join(self.words).split())[:400]
+            if len(title)>=12 and official_article(self.source,self.link):
+                u=urlsplit(self.link)
+                canonical=u._replace(query=("id="+parse_qs(u.query)["id"][0]) if self.source=="Upbit" else "",fragment="").geturl()
+                if len(title)>len(self.entries.get(canonical,"")):self.entries[canonical]=title
+            self.link=None;self.words=[]
+
+def news_fetch(source,url):
+    with urlopen(Request(url,headers={"User-Agent":"Radarix announcement monitor/1.0","Accept":"text/html"}),timeout=15) as f:
+        if urlsplit(f.geturl()).hostname not in {urlsplit(url).hostname,"www.upbit.com","upbit.com"}:raise ValueError()
+        body=f.read(8*1024*1024+1)
+        if len(body)>8*1024*1024:raise ValueError()
+    p=NewsLinks(source,url);p.feed(body.decode("utf-8","replace"))
+    if not p.entries:raise ValueError("Duyuru bağlantısı bulunamadı")
+    return p.entries
+
+def news_delta(entries,known):
+    # First successful fetch seeds history; subsequent observations are candidates.
+    new=[] if known is None else [(url,title,category(title)) for url,title in entries.items() if url not in known and category(title)]
+    return new,set(entries) if known is None else known|set(entries)
+
+def news_status():
+    with NEWS_LOCK:
+        lines=["Haber radarı: "+("açık" if NEWS_ENABLED else "kapalı")]+[name+": "+NEWS_STATUS.get(name,"henüz doğrulanmadı") for name,_ in NEWS_SOURCES]
+        for source,url,title,kind in list(NEWS_RECENT)[-5:][::-1]:
+            lines.append(f"{kind} • {source}\n{title}\n{url}")
+    return "\n".join(lines)
+
+def news_monitor():
+    known={}
+    while True:
+        for source,url in NEWS_SOURCES:
+            try:
+                items=news_fetch(source,url);new,keys=news_delta(items,known.get(source));known[source]=keys
+                with NEWS_LOCK:NEWS_STATUS[source]=f"sayfa okundu ({len(items)} bağlantı; {q.fast.stamp(q.fast.ms())} TSİ)"
+                for link,title,kind in new[:10]:
+                    with NEWS_LOCK:NEWS_RECENT.append((source,link,title,kind))
+                    try:
+                        msg=f"RADARIX • {kind}\nKaynak: {source}\n{title}\n{link}\nİlk görülme: {q.fast.stamp(q.fast.ms())} TSİ. Yayın zamanı ve haber etkisi ayrıca doğrulanmalıdır."
+                        image=event_card(kind,source+" • İlk görülme "+q.fast.stamp(q.fast.ms())+" TSİ",[title,"Başlık eşleşmesi; yayın tarihi ve haber etkisi ayrıca doğrulanmalı."],"#ffcf43")
+                        q.fast.e.send(image,msg[:1024])
+                    except (Exception,SystemExit):print("Haber gönderilemedi.",flush=True)
+                    time.sleep(2)
+            except Exception:
+                with NEWS_LOCK:NEWS_STATUS[source]="veri doğrulanamadı"
+        time.sleep(120)
+
+
+# V10: read-only context adapters. No exchange trading keys are used.
+from urllib.request import build_opener, HTTPRedirectHandler
+from urllib.error import HTTPError
+from concurrent.futures import ThreadPoolExecutor
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self,*args,**kwargs):return None
+V10_BLOCK={};V10_CACHE={};V10_LOCK=threading.Lock()
+def read_context(provider,path,params=None):
+    hosts={"binance":"https://fapi.binance.com","gecko":"https://api.coingecko.com/api/v3","glass":"https://open-api-v4.coinglass.com"}
+    headers={"User-Agent":"Radarix-context/1.0","Accept":"application/json"}
+    if provider=="gecko":
+        key=os.getenv("COINGECKO_DEMO_API_KEY","")
+        if not key:raise ValueError("API anahtarı yok")
+        headers["x-cg-demo-api-key"]=key
+    if provider=="glass":
+        key=os.getenv("COINGLASS_API_KEY","")
+        if not key:raise ValueError("API anahtarı yok")
+        headers["CG-API-KEY"]=key
+    with V10_LOCK:
+        if time.monotonic()<V10_BLOCK.get(provider,0):raise RuntimeError("İstek limiti")
+    try:
+        url=hosts[provider]+path+("?" + urlencode(params) if params else "")
+        with build_opener(NoRedirect()).open(Request(url,headers=headers),timeout=6) as f:
+            raw=f.read(12*1024*1024+1)
+        if len(raw)>12*1024*1024:raise ValueError()
+        return json.loads(raw)
+    except HTTPError as ex:
+        if ex.code in (401,403,418,429,451):
+            with V10_LOCK:V10_BLOCK[provider]=time.monotonic()+300
+        raise RuntimeError("Kaynak isteği reddetti") from None
+
+def num(v,positive=False,nonnegative=False):
+    try:
+        if isinstance(v,bool) or v is None:return None
+        x=float(v)
+        if not math.isfinite(x) or (positive and x<=0) or (nonnegative and x<0):return None
+        return x
+    except (ValueError,TypeError,OverflowError):return None
+
+def iso_ms(v):
+    try:
+        d=datetime.fromisoformat(str(v).replace("Z","+00:00"))
+        return int(d.timestamp()*1000) if d.tzinfo else None
+    except (ValueError,TypeError,OverflowError):return None
+
+def within(ts,now,limit):
+    return ts is not None and 0<=now-ts<=limit
+
+def parse_oi(raw,s,now):
+    by={}
+    for x in raw:
+        try:
+            t=int(x["timestamp"]);v=num(x["sumOpenInterest"],positive=True);n=num(x["sumOpenInterestValue"],nonnegative=True)
+            if x["symbol"]==s and v is not None and n is not None and t<=now:by[t]=(v,n)
+        except (KeyError,ValueError,TypeError):continue
+    if not by:return {}
+    t=max(by)
+    if not within(t,now,1200000):return {}
+    out={"oi":by[t][0],"oi_value":by[t][1],"oi_time":t}
+    for h in (1,4,24):
+        prev=by.get(t-h*3600000)
+        if prev:out["oi_"+str(h)]=(by[t][0]/prev[0]-1)*100
+    return out
+
+def parse_funding(raw,s,now):
+    try:
+        ts=int(raw["time"]);rate=num(raw["lastFundingRate"]);p=num(raw["markPrice"],positive=True);idx=num(raw["indexPrice"],positive=True)
+        if raw["symbol"]!=s or not within(ts,now,120000) or rate is None or p is None or idx is None:return {}
+        return {"funding":rate*100,"basis":(p/idx-1)*100,"mark":p,"funding_time":ts}
+    except (KeyError,TypeError,ValueError):return {}
+
+def futures_context(s):
+    out={}
+    for path,params,parse in [
+        ("/futures/data/openInterestHist",{"symbol":s,"period":"5m","limit":289},parse_oi),
+        ("/fapi/v1/premiumIndex",{"symbol":s},parse_funding)]:
+        try:out.update(parse(read_context("binance",path,params),s,q.fast.ms()))
+        except (Exception,SystemExit):pass
+    return out
+
+def gecko_ticker_match(items,coin,s,now):
+    return any(isinstance(i,dict) and i.get("coin_id")==coin and i.get("base")==s[:-4] and i.get("target")=="USDT" and i.get("target_coin_id")=="tether" and i.get("market",{}).get("identifier")=="binance" and i.get("is_stale") is False and i.get("is_anomaly") is False and within(iso_ms(i.get("last_fetch_at")),now,3600000) for i in items)
+
+def gecko_parse(data,coin,s,now):
+    if data.get("id")!=coin or str(data.get("symbol","")).upper()!=s[:-4]:raise ValueError()
+    m=data["market_data"];ts=iso_ms(m.get("last_updated") or data.get("last_updated"))
+    if not within(ts,now,3600000):raise ValueError("Eski temel veri")
+    def usd(k):return num((m.get(k) or {}).get("usd"),nonnegative=True)
+    cap=usd("market_cap");vol=usd("total_volume");circ=num(m.get("circulating_supply"),nonnegative=True);tot=num(m.get("total_supply"),positive=True);maximum=num(m.get("max_supply"),positive=True)
+    return {"id":coin,"name":str(data.get("name",coin))[:60],"rank":num(data.get("market_cap_rank"),positive=True),"time":ts,"cap":cap,"volume":vol,"fdv":usd("fully_diluted_valuation"),"ath":usd("ath"),"ath_change":num((m.get("ath_change_percentage") or {}).get("usd")),"circ":circ,"total":tot,"max":maximum,"circ_pct":100*circ/tot if circ is not None and tot and circ<=tot else None,"vol_pct":100*vol/cap if vol is not None and cap else None,"categories":[str(x)[:64] for x in (data.get("categories") or []) if isinstance(x,str)][:20]}
+
+def gecko_context(s):
+    if not os.getenv("COINGECKO_DEMO_API_KEY"):return {"status":"Demo API anahtarı gerekli"}
+    try:
+        with V10_LOCK:cached=V10_CACHE.get(("gecko",s))
+        if cached and within(cached.get("time"),q.fast.ms(),300000):return cached
+        # Search exact ticker, then prove the Binance spot USDT listing matches coin ID.
+        found=read_context("gecko","/search",{"query":s[:-4]})
+        ids=list(dict.fromkeys(x["id"] for x in found["coins"] if str(x.get("symbol","")).upper()==s[:-4] and re.fullmatch(r"[a-z0-9-]{1,100}",x.get("id",""))))
+        if not 1<=len(ids)<=5:return {"status":"Coin kimliği belirsiz / eşleme gerekli"}
+        matches=[]
+        for coin in ids:
+            raw=read_context("gecko","/coins/"+coin+"/tickers",{"exchange_ids":"binance","page":1})
+            tickers=raw["tickers"]
+            if gecko_ticker_match(tickers,coin,s,q.fast.ms()):matches.append(coin)
+            elif len(tickers)>=100:return {"status":"Coin eşlemesi tamamlanamadı"}
+        if len(matches)!=1:return {"status":"Binance paritesi tekil eşleşmedi"}
+        coin=matches[0]
+        data=read_context("gecko","/coins/"+coin,{"localization":"false","tickers":"false","market_data":"true","sparkline":"false"})
+        parsed=gecko_parse(data,coin,s,q.fast.ms());parsed["status"]="Eşleme doğrulandı"
+        with V10_LOCK:
+            if len(V10_CACHE)>=300:V10_CACHE.clear()
+            V10_CACHE[("gecko",s)]=parsed
+        return parsed
+    except (Exception,SystemExit):return {"status":"Veri / kaynak doğrulanamadı"}
+
+def glass_parse(raw,s,now):
+    if str(raw.get("code"))!="0":raise ValueError()
+    rows=[x for x in raw["data"] if x.get("exchange_name")=="Binance" and x.get("instrument_id")==s and x.get("symbol")==s[:-4]+"/USDT"]
+    if len(rows)!=1:raise ValueError()
+    x=rows[0]
+    return {"observed":now,"long_liq":num(x.get("long_liquidation_usd_24h"),nonnegative=True),"short_liq":num(x.get("short_liquidation_usd_24h"),nonnegative=True),"long_vol":num(x.get("long_volume_usd"),nonnegative=True),"short_vol":num(x.get("short_volume_usd"),nonnegative=True)}
+
+def heat_parse(raw,now):
+    if str(raw.get("code"))!="0":raise ValueError()
+    d=raw["data"];ts=int(d["update_time"])
+    if not within(ts,now,900000):raise ValueError()
+    prices=[num(x,positive=True) for x in d["y_axis"]];candles=d["price_candlesticks"];points=d["liquidation_leverage_data"]
+    if not prices or len(prices)>2000 or any(p is None for p in prices) or len(set(prices))!=len(prices) or not candles or len(candles)>5000 or len(points)>400000:raise ValueError()
+    last=num(candles[-1][4],positive=True)
+    if last is None or not within(int(candles[-1][0])*1000,now,1800000):raise ValueError()
+    # Only the most recent time column, not a sum of historical/model intensities.
+    cur={}
+    for i,j,v in points:
+        if type(i) is not int or type(j) is not int or not 0<=i<len(candles) or not 0<=j<len(prices):raise ValueError()
+        z=num(v,nonnegative=True)
+        if z is None:raise ValueError()
+        if i==len(candles)-1:
+            if j in cur:raise ValueError()
+            if z>0:cur[j]=z
+    levels=[(prices[j],v) for j,v in cur.items()]
+    return {"time":ts,"reference":last,"upper":sorted(((p,v) for p,v in levels if p>last),key=lambda z:-z[1])[:3],"lower":sorted(((p,v) for p,v in levels if p<last),key=lambda z:-z[1])[:3]}
+
+def glass_context(s):
+    if not os.getenv("COINGLASS_API_KEY"):return {"status":"API anahtarı / abonelik gerekli"}
+    out={"status":"Veri doğrulanamadı"}
+    try:
+        raw=read_context("glass","/api/futures/pairs-markets",{"symbol":s[:-4]})
+        out.update(glass_parse(raw,s,q.fast.ms()));out["status"]="Yanıt alındı • yayın zamanı belirtilmiyor"
+    except (Exception,SystemExit):pass
+    if os.getenv("RADARIX_GLASS_HEATMAP")=="1":
+        try:out["heat"]=heat_parse(read_context("glass","/api/futures/liquidation/heatmap/model1",{"exchange":"Binance","symbol":s,"range":"12h"}),q.fast.ms())
+        except (Exception,SystemExit):out["heat_status"]="Harita erişimi / veri doğrulanamadı"
+    else:out["heat_status"]="Harita kapalı (isteğe bağlı plan)"
+    return out
+
+def v10_context(s):
+    # Fetch independent providers concurrently to avoid delaying the next live snapshot.
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        a=pool.submit(futures_context,s);b=pool.submit(gecko_context,s);c=pool.submit(glass_context,s)
+        return a.result(),b.result(),c.result()
+
+def compact(v,unit=""):
+    if v is None:return "Veri yok"
+    for n,suffix in [(1e12,"T"),(1e9,"B"),(1e6,"M"),(1e3,"K")]:
+        if abs(v)>=n:return f"{v/n:,.2f}{suffix} {unit}".strip()
+    return f"{v:,.2f} {unit}".strip()
+
+def pct(v,signed=False):
+    return "Veri yok" if v is None else (f"%{v:+.2f}" if signed else f"%{v:.2f}")
+
+def six_rules(g):
+    cat=g.get("categories",[])
+    cat_ok=any(re.search(r"artificial intelligence|\bai\b|meme|real.world asset|\brwa\b|decentralized finance|\bdefi\b",x,re.I) for x in cat) if cat else None
+    return [("Büyük boğa görmemiş",None),("Piyasa değeri ≤ 100M USD",g["cap"]<=100e6 if g.get("cap") is not None else None),("AI / Meme / RWA / DeFi",cat_ok),("Hacim / değer ≥ %10",g["vol_pct"]>=10 if g.get("vol_pct") is not None else None),("Dolaşım / toplam arz ≥ %50",g["circ_pct"]>=50 if g.get("circ_pct") is not None else None),("Güçlü ekip / kurumsal destek",None)]
+
+def v10_panel(image,f,g,c,now=None,demo=False):
+    from PIL import Image, ImageDraw,ImageFont
+    import matplotlib
+    now=q.fast.ms() if now is None else now
+    old=Image.open(io.BytesIO(image)).convert("RGB");w=old.width
+    if w!=1600:raise ValueError("Görsel genişliği")
+    bg="#020b16";panel="#081a27";white="#f4fbff";muted="#b5c9d8";cyan="#26e9ff";green="#29ff8a";amber="#ffcf43";red="#ff526c"
+    im=Image.new("RGB",(1600,1640),bg);d=ImageDraw.Draw(im);fp=Path(matplotlib.get_data_path())/"fonts/ttf"
+    def txt(x,y,t,color=white,size=30,bold=False,maxwidth=1440):
+        font=ImageFont.truetype(str(fp/("DejaVuSans-Bold.ttf" if bold else "DejaVuSans.ttf")),size)
+        t=str(t)
+        while d.textlength(t,font=font)>maxwidth and len(t)>4:t=t[:-4]+"…"
+        d.text((x,y),t,font=font,fill=color)
+    def box(x,y,x2,y2,color):d.rounded_rectangle((x,y,x2,y2),radius=23,fill=panel,outline=color,width=3)
+    def row(x,y,label,value,color=white):
+        txt(x,y,label,muted,24,maxwidth=335);txt(x+350,y,value,color,28,True,maxwidth=320)
+    txt(50,22,"RADARIX • TEMEL VE VADELİ PİYASA",cyan,42,True)
+    if demo:txt(1190,30,"TEMSİLİ VERİ",amber,27,True,maxwidth=350)
+    box(48,90,785,690,cyan);box(815,90,1552,690,green)
+    txt(75,114,"TEMEL ANALİZ • CoinGecko",cyan,30,True)
+    txt(75,160,g.get("status","Veri yok"),muted,23,maxwidth=680)
+    valid=within(g.get("time"),now,3600000)
+    if valid:
+        txt(75,190,g["name"]+" • "+q.fast.stamp(g["time"])+" TSİ",white,24,True,maxwidth=680)
+    gg=g if valid else {}
+    for i,(name,v) in enumerate([("Piyasa değeri",compact(gg.get("cap"),"USD")),("FDV",compact(gg.get("fdv"),"USD")),("24s hacim",compact(gg.get("volume"),"USD")),("Hacim / piyasa değeri",pct(gg.get("vol_pct"))),("Dolaşım / toplam arz",pct(gg.get("circ_pct"))),("Dolaşımdaki arz",compact(gg.get("circ"))),("Toplam / azami arz",compact(gg.get("total"))+" / "+compact(gg.get("max"))),("Piyasa sırası",str(int(gg["rank"])) if gg.get("rank") else "Veri yok"),("Zirveden değişim",pct(gg.get("ath_change"),True)),("Tarihî zirve",fmt(gg["ath"])+" USD" if gg.get("ath") is not None else "Veri yok")]):row(75,235+i*42,name,v)
+    txt(75,655,"Kategori: "+(", ".join(gg.get("categories",[])[:3]) or "Veri yok"),muted,21,maxwidth=680)
+    txt(842,114,"VADELİ • Binance USD-M",green,30,True)
+    of=f if within(f.get("oi_time"),now,1200000) else {};ff=f if within(f.get("funding_time"),now,120000) else {}
+    txt(842,160,"OI: "+(q.fast.stamp(of["oi_time"])+" TSİ" if of else "Veri yok")+" • Funding: "+(q.fast.stamp(ff["funding_time"]) if ff else "Yok"),muted,22,maxwidth=680)
+    for i,(name,v) in enumerate([("Açık pozisyon değeri",compact(of.get("oi_value"),"USDT")),("Açık pozisyon adedi",compact(of.get("oi"))),("OI değişimi 1 saat",pct(of.get("oi_1"),True)),("OI değişimi 4 saat",pct(of.get("oi_4"),True)),("OI değişimi 24 saat",pct(of.get("oi_24"),True)),("Son funding oranı",pct(ff.get("funding"),True)),("Mark / endeks farkı",pct(ff.get("basis"),True))]):row(842,210+i*55,name,v)
+    txt(842,630,"OI değişimi adet bazlıdır; yönü tek başına göstermez.",muted,20,maxwidth=680)
+    box(48,710,1552,890,amber)
+    txt(75,730,"GERÇEKLEŞEN LİKİDASYON • CoinGlass / Binance",amber,29,True)
+    txt(75,776,c.get("status","Veri yok"),muted,21,maxwidth=1440)
+    cv=c if within(c.get("observed"),now,300000) else {}
+    txt(75,829,"24s LONG: "+compact(cv.get("long_liq"),"USD"),red,30,True,maxwidth=700)
+    txt(820,829,"24s SHORT: "+compact(cv.get("short_liq"),"USD"),green,30,True,maxwidth=700)
+    box(48,910,1552,1320,cyan)
+    txt(75,930,"LİKİDASYON BÖLGELERİ • CoinGlass Model 1",cyan,31,True)
+    heat=c.get("heat")
+    if heat and within(heat.get("time"),now,900000):
+        txt(75,980,"Son model dilimi • Referans: "+fmt(heat["reference"])+" • "+q.fast.stamp(heat["time"])+" TSİ",muted,24)
+        allv=[v for k in ("upper","lower") for _,v in heat[k]]
+        mx=max(allv,default=1)
+        for k,x,col,label in [("upper",75,green,"ÜST • SHORT bölgeleri"),("lower",825,red,"ALT • LONG bölgeleri")]:
+            txt(x,1035,label,col,28,True,maxwidth=700)
+            for i,(p,v) in enumerate(heat[k]):
+                y=1090+i*57
+                txt(x,y,fmt(p)+" ("+pct((p/heat["reference"]-1)*100,True)+")",white,25,maxwidth=350)
+                d.rounded_rectangle((x+365,y+7,x+680,y+29),radius=10,fill="#182d3c")
+                d.rounded_rectangle((x+365,y+7,x+365+max(1,315*v/mx),y+29),radius=5,fill=col)
+            if not heat[k]:txt(x,1090,"Modelde belirgin veri yok",muted,25)
+        txt(75,1275,"Çubuklar göreli model yoğunluğudur; gerçekleşmiş tutar veya USD değildir.",muted,22)
+    else:txt(75,1015,c.get("heat_status","API anahtarı / uygun plan gerekli"),muted,28)
+    box(48,1340,1552,1565,amber)
+    txt(75,1360,"KORAY • 6 KRİTER FİLTRESİ",amber,30,True)
+    for i,(name,val) in enumerate(six_rules(gg)):
+        x=75+750*(i%2);y=1410+45*(i//2)
+        txt(x,y,name,white,23,maxwidth=505)
+        txt(x+515,y,"UYUMLU" if val is True else "UYUM YOK" if val is False else "BELİRSİZ",green if val is True else red if val is False else amber,23,True,maxwidth=185)
+    txt(75,1590,"Eksik veri ≠ sıfır • Kilit açılımı ayrıca doğrulanmalı • Otomatik işlem yok",muted,23)
+    joined=Image.new("RGB",(1600,old.height+im.height),bg);joined.paste(old);joined.paste(im,(0,old.height));buf=io.BytesIO();joined.save(buf,format="PNG");old.close();return buf.getvalue()
 
 q_original_symbol=q.symbol
 q.symbol=norm_symbol
@@ -925,6 +1582,9 @@ def worker():
     while True:
         msg = jobs.get()
         try:
+            command=msg.strip().casefold().lstrip("/").split("@")[0]
+            if command in ("radar","balina","haber"):
+                q.say((market_status()+"\n\n"+news_status()) if command=="radar" else market_status() if command=="balina" else news_status());continue
             s = q.symbol(msg)
             if not s:
                 q.say(q.HELP)
@@ -1025,5 +1685,9 @@ elif __name__ == "__main__":
         threading.Thread(target=fast_monitor,daemon=True).start()
     if ready and enabled and os.getenv("RADARIX_LIVE_TAPE")=="1":
         for target in (tape_connection,tape_evaluate,tape_send):threading.Thread(target=target,daemon=True).start()
+    if ready and enabled and MARKET_ENABLED:
+        for target in (market_supervisor,market_sender):threading.Thread(target=target,daemon=True).start()
+    if ready and enabled and NEWS_ENABLED:
+        threading.Thread(target=news_monitor,daemon=True).start()
     print("Radarix test sunucusu hazır.", flush=True)
     server.serve_forever()
