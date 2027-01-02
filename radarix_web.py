@@ -654,6 +654,11 @@ def tape_text(s,t):
         else:lines.append(f"{n} sn: Veri birikiyor")
     return "\n".join(lines)
 
+def stream_error(exc):
+    # Only log class and numeric status, never URLs or credentials.
+    status=getattr(getattr(exc,"response",None),"status_code",None)
+    return type(exc).__name__ + (f" HTTP {status}" if isinstance(status,int) else "")
+
 def tape_connection():
     try:from websockets.sync.client import connect
     except ImportError:
@@ -669,8 +674,8 @@ def tape_connection():
                     msg=json.loads(ws.recv(timeout=30))
                     if isinstance(msg,dict) and isinstance(msg.get("data"),dict):
                         tape_ingest(msg["data"],q.fast.ms())
-        except Exception:
-            print("Canlı veri akışı kesildi; yeniden bağlantı kuruluyor.",flush=True)
+        except Exception as exc:
+            print("Canlı veri akışı kesildi: "+stream_error(exc),flush=True)
         finally:
             with TAPE_LOCK:TAPE.clear()
         time.sleep(delay);delay=min(delay*2,60)
@@ -1161,7 +1166,7 @@ def market_shard(symbols,stop):
                     e=msg.get("data",{})
                     if e.get("e")=="serverShutdown":break
                     if e.get("e")=="aggTrade" and e.get("s") in symbols:market_ingest(e,q.fast.ms())
-        except Exception:print("Piyasa akışı kesildi; yeniden bağlanıyor.",flush=True)
+        except Exception as exc:print("Piyasa akışı kesildi: "+stream_error(exc),flush=True)
         finally:
             with MARKET_LOCK:
                 for s in symbols:MARKET.pop(s,None)
@@ -1574,6 +1579,7 @@ q.report=visual_report
 secret = os.getenv("TELEGRAM_WEBHOOK_SECRET", "")
 enabled = os.getenv("RADARIX_ENABLE_WEBHOOK") == "1"
 ready = bool(q.TOKEN and q.CHAT and re.fullmatch(r"[A-Za-z0-9_-]{32,256}", secret))
+telegram_verified = threading.Event()
 jobs = queue.Queue(maxsize=4)
 seen = deque(maxlen=1024)
 lock = threading.Lock()
@@ -1621,7 +1627,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if self.path != "/telegram":
             return self.reply(404)
-        if not enabled or not ready:
+        if not enabled or not ready or not telegram_verified.is_set():
             return self.reply(503)
         header = self.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
         if not hmac.compare_digest(header.encode(), secret.encode()):
@@ -1636,8 +1642,10 @@ class Handler(BaseHTTPRequestHandler):
             chat = m["chat"]
             uid, msg = u["update_id"], m["text"]
             age = time.time() - m["date"]
-            if (chat["type"] != "private" or str(chat["id"]) != q.CHAT
-                or not isinstance(uid, int) or not isinstance(msg, str)
+            if chat["type"] != "private" or str(chat["id"]) != q.CHAT:
+                print("Telegram mesajı geldi; izinli özel sohbet ile eşleşmedi.",flush=True)
+                return self.reply(200)
+            if (not isinstance(uid, int) or not isinstance(msg, str)
                 or len(msg) > 100 or not -30 <= age <= 300):
                 return self.reply(200)
         except (KeyError, TypeError, ValueError, OSError):
@@ -1655,24 +1663,57 @@ class Handler(BaseHTTPRequestHandler):
 def register():
     if not enabled or not ready:
         print("Webhook kapalı veya gizli ayarlar eksik.", flush=True)
-        return
+        return False
     base = os.getenv("RENDER_EXTERNAL_URL", "").rstrip("/")
-    if not re.fullmatch(r"https://[a-z0-9-]+\.onrender\.com", base):
-        print("Render adresi doğrulanamadı.", flush=True)
+    if base != "https://radarix-v10-test.onrender.com":
+        print("Test Render adresi doğrulanamadı; webhook değiştirilmedi.", flush=True)
+        return False
+    url=base+"/telegram"
+    expected="radarixv10koraytestbot"
+    for attempt,wait in enumerate((3,5,10,20,40),1):
+        time.sleep(wait)
+        phase="getMe"
+        try:
+            bot=q.api("getMe")
+            if not isinstance(bot,dict) or str(bot.get("username","")).casefold()!=expected:
+                print("Token test botuna ait değil; başka bot korunuyor.",flush=True)
+                return False
+            phase="getWebhookInfo"
+            old=q.api("getWebhookInfo").get("url","")
+            if old and old!=url:
+                print("Başka webhook aktif; değiştirilmedi.",flush=True)
+                return False
+            phase="setWebhook"
+            if q.api("setWebhook",url=url,secret_token=secret,
+                     allowed_updates=["message"],max_connections=1,
+                     drop_pending_updates=False) is not True:
+                raise RuntimeError("Telegram API reddetti")
+            telegram_verified.set()
+            print("Radarix webhook hazır.",flush=True)
+            return True
+        except (Exception,SystemExit) as exc:
+            safe=re.fullmatch(r"Telegram HTTP ([0-9]{3})",str(exc))
+            code=int(safe.group(1)) if safe else None
+            print(f"Telegram {phase}: "+(f"HTTP {code}" if code else type(exc).__name__)+f" (deneme {attempt}/5)",flush=True)
+            if code in (401,404,403) and phase=="getMe":
+                print("Test bot tokenı doğrulanamadı.",flush=True)
+                return False
+    print("Webhook kurulamadı; deneme sınırı doldu.",flush=True)
+    return False
+
+def start_test_connections():
+    if not register():
         return
-    url = base + "/telegram"
-    try:
-        old = q.api("getWebhookInfo").get("url", "")
-        if old and old != url:
-            print("Başka webhook aktif; değiştirilmedi.", flush=True)
-            return
-        if q.api("setWebhook", url=url, secret_token=secret,
-                 allowed_updates=["message"], max_connections=1,
-                 drop_pending_updates=False) is not True:
-            raise RuntimeError()
-        print("Radarix webhook hazır.", flush=True)
-    except (Exception, SystemExit):
-        print("Webhook kurulamadı.", flush=True)
+    if os.getenv("RADARIX_FAST_MONITOR")=="1":
+        threading.Thread(target=fast_monitor,daemon=True).start()
+    if os.getenv("RADARIX_LIVE_TAPE")=="1":
+        for target in (tape_connection,tape_evaluate,tape_send):
+            threading.Thread(target=target,daemon=True).start()
+    if MARKET_ENABLED:
+        for target in (market_supervisor,market_sender):
+            threading.Thread(target=target,daemon=True).start()
+    if NEWS_ENABLED:
+        threading.Thread(target=news_monitor,daemon=True).start()
 
 if __name__ == "__main__" and "--pump-scan" in sys.argv:
     if not q.TOKEN or not q.CHAT:raise SystemExit("Telegram secrets eksik")
@@ -1680,14 +1721,6 @@ if __name__ == "__main__" and "--pump-scan" in sys.argv:
 elif __name__ == "__main__":
     server = ThreadingHTTPServer(("0.0.0.0", int(os.getenv("PORT", "10000"))), Handler)
     threading.Thread(target=worker, daemon=True).start()
-    threading.Thread(target=register, daemon=True).start()
-    if ready and enabled and os.getenv("RADARIX_FAST_MONITOR")=="1":
-        threading.Thread(target=fast_monitor,daemon=True).start()
-    if ready and enabled and os.getenv("RADARIX_LIVE_TAPE")=="1":
-        for target in (tape_connection,tape_evaluate,tape_send):threading.Thread(target=target,daemon=True).start()
-    if ready and enabled and MARKET_ENABLED:
-        for target in (market_supervisor,market_sender):threading.Thread(target=target,daemon=True).start()
-    if ready and enabled and NEWS_ENABLED:
-        threading.Thread(target=news_monitor,daemon=True).start()
+    threading.Thread(target=start_test_connections, daemon=True).start()
     print("Radarix test sunucusu hazır.", flush=True)
     server.serve_forever()
